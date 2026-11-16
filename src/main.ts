@@ -12,6 +12,9 @@ import AuthController from "./controllers/auth.controller";
 import GeoController from "./controllers/geo.controller";
 import { Logger, logRoutes } from "@in.pulse-crm/utils";
 import { startZeroTierRecovery } from "./services/zerotier-recovery.service";
+import { CATALOG_BOUNDARY_MARKER, requireInternalTransport, transportProbe } from "./utils/internal-transport";
+import { createAdminRouter } from "./admin/router";
+import { adminParserError } from "./admin/parser-error";
 
 const app = express();
 const appPort = Number(process.env["LISTEN_PORT"]) || 8000;
@@ -25,10 +28,19 @@ const controllers = {
 	geo: new GeoController(),
 };
 
+app.use("/api", (_req, res, next) => { res.setHeader("Cache-Control", "no-store"); res.vary("Authorization"); next(); });
+app.use("/api/instances/:clientName/query", requireInternalTransport);
+app.use("/api/instances/:clientName/query-once", requireInternalTransport);
+app.get("/_internal/transport-probe", transportProbe);
+app.get("/api/instances/_internal/transport-probe", transportProbe);
+app.get("/health", (_req, res) => res.json({ service: "instances", catalogBoundary: CATALOG_BOUNDARY_MARKER }));
 app.use(createCrmRegistrationRouter());
+app.use("/api/internal/admin", express.json({ limit: "1mb" }));
 app.use(express.json({ limit: "20mb" }));
 app.use(express.urlencoded({ limit: "20mb", extended: true }));
 app.use(cors());
+app.use(createAdminRouter());
+app.use(adminParserError);
 app.use(controllers.auth.router);
 app.use(controllers.instances.router);
 app.use(controllers.servers.router);

@@ -4,6 +4,11 @@ import ClientPool from "../entities/client-pool.entity";
 import ServersService from "./servers.service";
 
 class PoolsService {
+	/** Explicit apply retires only this tenant; MySQL drains queries already using the pool. */
+	public static async invalidate(instanceName: string): Promise<void> {
+		await PoolsService.creatingPools.get(instanceName)?.catch(() => undefined);
+		for (const pool of [...PoolsService.pools]) if (pool.name === instanceName) PoolsService.removePool(pool);
+	}
 	private static readonly pools: Array<ClientPool> = [];
 	private static readonly poolHealthCheckInterval = 30000; // 30 segundos
 	private static readonly creatingPools = new Map<
@@ -153,8 +158,9 @@ class PoolsService {
 		instanceName: string,
 		query: string,
 		parameters: unknown,
+		options: { retryOnConnectionLoss?: boolean } = {},
 	) {
-		const maxRetries = 3;
+		const maxRetries = options.retryOnConnectionLoss === false ? 1 : 3;
 		let lastError: any;
 
 		for (let attempt = 1; attempt <= maxRetries; attempt++) {

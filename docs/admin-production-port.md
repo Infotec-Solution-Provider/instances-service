@@ -1,0 +1,11 @@
+# Production registry administrative port
+
+Based on `55e1e2578247e2081f0a63d069adc6fda8c517f6`. Before editing, a clean local build reproduced live main.js, pools.service.js, instances.service.js and instances.controller.js exactly. Those hashes prove only the replaced/dependency boundary, not the entire runtime provenance. The old public catalogue DTO and internal-transport fence remain untouched.
+
+The port adds signed /api/internal/admin plus a bounded parser/error handler, typed administrative settings and lazy transaction/pool support required for atomic CRM changes and receipt recording. No public CRUD, catalogue-ordering, telephony, email, administration-transfer or transaction HTTP route was imported from homolog. The transaction engine creates no connection or timer until an administrative transaction uses it.
+
+The old pools implementation gains explicit per-tenant invalidation and an optional fourth query argument disabling connection-loss retries for administrative reads. Existing three-argument callers keep their previous behavior. Database apply retires only the selected tenant; transaction pools respect in-flight leases. The new helpers read existing connection metadata only when the authorized operation requests it.
+
+Existing source-specific schema-availability handling is included: missing CRM/SIP/WebRTC tables or unsupported columns are unavailable before values are read. Generic database errors remain errors. Writes still require InnoDB and an owner-local operation receipt; missing schema never triggers DDL or provisioning. Staged CRM credentials remain encrypted, bound to environment and tenant, and application is separate from save.
+
+Validation uses fake connections and module-level test doubles, covering signature delegation, redaction, revision conflict, atomic receipts/rollback, missing schema, transaction deadlines, lost COMMIT, no callback replay, pool admission/drain and legacy query compatibility. The optional comparison with users CRUD catalogue is skipped because those independent CRUD modules are deliberately outside this port. No real database mutation or live process action was used. Production rollout requires per-database preflight/migrations, protected signing-public-key configuration and a separate revision/staging key; these are not performed by the code port.
