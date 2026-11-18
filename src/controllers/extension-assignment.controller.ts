@@ -3,10 +3,11 @@ import { Router } from "express";
 import { getTenantDatabase } from "../services/tenant-database.service";
 import { TenantDatabaseError } from "../tenant-database/error";
 import { assignExtension, parseExtensionAssignment } from "../telephony-runtime/extension-assignment";
+import { extensionAssignmentKey } from "../telephony-runtime/extension-assignment-key";
 
 const conflicts = new Set(["TENANT_EXTENSION_ASSIGNMENT_CHANGED", "TENANT_EXTENSION_SHIFT_UNAVAILABLE", "TENANT_EXTENSION_PENDING_AGENDA"]);
 
-export function createExtensionAssignmentRouter(database = getTenantDatabase, signingKey = () => process.env["TENANT_TRANSACTION_SECRET"]) {
+export function createExtensionAssignmentRouter(database = getTenantDatabase, signingKey = extensionAssignmentKey) {
   const router = Router();
   const nonces = new Map<string, number>();
   router.post("/api/instances/:instance/extension-assignment", async (req, res) => {
