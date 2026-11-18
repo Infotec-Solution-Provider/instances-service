@@ -277,6 +277,7 @@ function callView(row: Row) {
 		callId: row["id"],
 		direction: row["direction"],
 		number: row["number"],
+		dialedNumber: row["dialed_number"] ?? row["number"],
 		extension: row["extension"],
 		operatorId: Number(row["operator_id"]),
 		scheduleId:
@@ -323,7 +324,11 @@ export async function executeRuntime(
 			return fail("INVALID_REQUEST");
 		const number = text(input["number"], 64),
 			scheduleId = integer(input["scheduleId"], true);
+		const dialedNumber = direction === "outgoing" && input["dialedNumber"] != null
+			? text(input["dialedNumber"], 32) : null;
 		if (direction === "outgoing" && !/^\+?[0-9*#]{1,32}$/.test(number))
+			return fail("INVALID_REQUEST");
+		if (dialedNumber !== null && !/^\+?[0-9*#]{1,32}$/.test(dialedNumber))
 			return fail("INVALID_REQUEST");
 		const state = await lockState(tx, actorId);
 		const existing = await tx.execute<Row[]>(
@@ -335,17 +340,28 @@ export async function executeRuntime(
 				Number(existing[0]!["operator_id"]) !== actorId ||
 				existing[0]!["direction"] !== direction ||
 				existing[0]!["number"] !== number ||
+				(existing[0]!["dialed_number"] ?? null) !== dialedNumber ||
 				(existing[0]!["schedule_id"] == null
 					? null
 					: Number(existing[0]!["schedule_id"])) !== scheduleId
 			)
 				return fail("OPERATION_REUSED");
-			return callView(existing[0]!);
+			return { ...callView(existing[0]!), created: false };
+		}
+		const automatic = input["requireAvailable"] === true;
+		if (automatic) {
+			const finishedId = integer(input["triggerFinishedId"])!;
+			const receipt = await tx.execute<Row[]>(
+				"SELECT 1 FROM telephony_finish_operations WHERE operation_id=? AND actor_id=? AND schedule_id=? LIMIT 1",
+				[callId, actorId, finishedId],
+			);
+			if (!receipt.length || !scheduleId || scheduleId === finishedId) return fail("SCHEDULE_UNAVAILABLE");
 		}
 		if (
 			direction === "outgoing" &&
 			state["state"] !== "available" &&
 			!(
+				input["requireAvailable"] !== true &&
 				state["state"] === "pending" &&
 				scheduleId &&
 				Number(state["pending_schedule_id"]) === scheduleId
@@ -372,7 +388,7 @@ export async function executeRuntime(
 			)[0];
 			const schedule = (
 				await tx.execute<Row[]>(
-					"SELECT CLIENTE,OPERADOR,CONCLUIDO FROM campanhas_clientes WHERE CODIGO=? FOR UPDATE",
+					`SELECT CLIENTE,OPERADOR,CONCLUIDO FROM campanhas_clientes WHERE CODIGO=?${automatic ? " AND DT_AGENDAMENTO<=NOW()" : ""} FOR UPDATE`,
 					[scheduleId],
 				)
 			)[0];
@@ -386,7 +402,7 @@ export async function executeRuntime(
 				return fail("SCHEDULE_UNAVAILABLE");
 		}
 		await tx.execute(
-			"INSERT INTO telephony_calls (id,operator_id,direction,number,extension,schedule_id,customer_id,state,prepared_at,updated_at) VALUES (?,?,?,?,?,?,?,'prepared',UTC_TIMESTAMP(),UTC_TIMESTAMP())",
+			`INSERT INTO telephony_calls (id,operator_id,direction,number,extension,schedule_id,customer_id,state,prepared_at,updated_at${dialedNumber === null ? "" : ",dialed_number"}) VALUES (?,?,?,?,?,?,?,'prepared',UTC_TIMESTAMP(),UTC_TIMESTAMP()${dialedNumber === null ? "" : ",?"})`,
 			[
 				callId,
 				actorId,
@@ -395,6 +411,7 @@ export async function executeRuntime(
 				text(input["extension"], 32, true),
 				scheduleId,
 				customerId,
+				...(dialedNumber === null ? [] : [dialedNumber]),
 			],
 		);
 		if (direction === "outgoing")
@@ -402,7 +419,7 @@ export async function executeRuntime(
 				"UPDATE telephony_operator_state SET active_call_id=?,version=version+1,updated_at=UTC_TIMESTAMP() WHERE operator_id=?",
 				[callId, actorId],
 			);
-		return { callId, state: "prepared" };
+		return { callId, state: "prepared", created: true, ...(direction === "outgoing" ? { dialedNumber: dialedNumber ?? number } : {}) };
 	}
 	if (action === "event") {
 		const callId = uuid(input["callId"]),

@@ -107,6 +107,29 @@ for (const port of [13555, 13480])
 				await admin.query(
 					"UPDATE telephony_runtime_policy SET enabled=1,allow_change_reason=1,preflight_hash=REPEAT('a',64) WHERE id=1",
 				);
+				await t.test("next dial requires a matching finalization and reserves the actual destination only once", async () => {
+					await admin.query(fs.readFileSync(path.join(__dirname, "../docs/sql/20261118-telephony-dialed-number.sql"), "utf8"));
+					await admin.query("CREATE TABLE telephony_finish_operations(operation_id CHAR(36) PRIMARY KEY,actor_id INT,schedule_id INT) ENGINE=InnoDB");
+					await admin.query("INSERT INTO campanhas_clientes(CODIGO,CLIENTE,OPERADOR,CONCLUIDO,DT_AGENDAMENTO) VALUES(3,1,3,'NAO',NOW())");
+					const callId = randomUUID();
+					const input = { callId, direction: "outgoing", number: "5133334455", dialedNumber: "033334455",
+						scheduleId: 3, requireAvailable: true, triggerFinishedId: 4 };
+					await assert.rejects(command("prepare", input, 3), { code: "TENANT_TELEPHONY_SCHEDULE_UNAVAILABLE" });
+					await admin.query("INSERT INTO telephony_finish_operations VALUES(?,3,4)", [callId]);
+					await admin.query("UPDATE campanhas_clientes SET DT_AGENDAMENTO=DATE_ADD(NOW(), INTERVAL 1 DAY) WHERE CODIGO=3");
+					await assert.rejects(command("prepare", input, 3), { code: "TENANT_TELEPHONY_SCHEDULE_UNAVAILABLE" });
+					await admin.query("UPDATE campanhas_clientes SET DT_AGENDAMENTO=NOW() WHERE CODIGO=3");
+					const first = await command("prepare", input, 3);
+					assert.equal(first.created, true);
+					assert.equal(first.dialedNumber, "033334455");
+					const replay = await command("prepare", input, 3);
+					assert.equal(replay.created, false);
+					assert.equal(replay.number, "5133334455");
+					assert.equal(replay.dialedNumber, "033334455");
+					await admin.query("DELETE FROM telephony_calls WHERE id=?", [callId]);
+					await admin.query("DELETE FROM telephony_operator_state WHERE operator_id=3");
+					await admin.query("DELETE FROM campanhas_clientes WHERE CODIGO=3");
+				});
 				const callId = randomUUID();
 				await t.test(
 					"same UUID retries do not create another attempt; inactive schedule denied",

@@ -14,6 +14,7 @@ import { startZeroTierRecovery } from "./services/zerotier-recovery.service";
 import { createTenantTransactionsRouter } from "./controllers/tenant-transactions.controller";
 
 import { createCatalogOrderingRouter } from "./controllers/catalog-ordering.controller";
+import { createExtensionAssignmentRouter } from "./controllers/extension-assignment.controller";
 import { createAdminRouter } from "./admin/router";
 import { adminParserError } from "./admin/parser-error";
 
@@ -37,6 +38,7 @@ app.use(createAdminRouter());
 app.use(adminParserError);
 app.use(createTenantTransactionsRouter());
 app.use(createCatalogOrderingRouter());
+app.use(createExtensionAssignmentRouter());
 app.use(controllers.auth.router);
 app.use(controllers.instances.router);
 app.use(controllers.servers.router);
