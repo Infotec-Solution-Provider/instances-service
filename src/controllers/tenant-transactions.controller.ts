@@ -3,6 +3,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { Router } from "express";
 import { getTenantDatabase } from "../services/tenant-database.service";
 import { TenantDatabaseError } from "../tenant-database/error";
+import { parseRepair, repairOperation, repairTables, runCampaignRepair } from "../crm-campaign-repair/service";
 import { parseRuntimeCommand } from "../telephony-runtime/contract";
 import { runRuntime, afterTelephonyFinish } from "../telephony-runtime/runtime";
 import { parsePauseEligibility, operatorPauseEligibility } from "../telephony-runtime/operator-pause";
@@ -557,6 +558,13 @@ export function createTenantTransactionsRouter(
 			return reject(429, "TENANT_TRANSACTION_BUSY");
 		nonces.set(nonce, Number(timestamp) + windowMs);
 		try {
+			if (req.body?.operation === repairOperation) {
+				const command = parseRepair(req.body);
+				return res.json({ data: await database().transaction(
+					req.params["instance"]!, repairOperation, repairTables(command.routine),
+					tx => runCampaignRepair(tx, command),
+				) });
+			}
 			if (req.body?.operation === "operator.pause.eligibility") {
 				return res.json({ data: await operatorPauseEligibility(database(), req.params["instance"]!, parsePauseEligibility(req.body)) });
 			}
@@ -916,11 +924,14 @@ export function createTenantTransactionsRouter(
 			return reject(
 				safe.code === "TENANT_TRANSACTION_INVALID_REQUEST"
 					? 400
-					: safe.code === "TENANT_IMPORT_FORBIDDEN"
+					: ["TENANT_IMPORT_FORBIDDEN", "TENANT_CAMPAIGN_REPAIR_FORBIDDEN"].includes(safe.code)
 						? 403
+						: safe.code === "TENANT_CAMPAIGN_REPAIR_NOT_FOUND"
+							? 404
 						: [
 									"TENANT_TRANSACTION_AFFECTED_ROWS",
 									"TENANT_IMPORT_DUPLICATE",
+									"TENANT_CAMPAIGN_REPAIR_CHANGED",
 									"TENANT_IMPORT_OPERATION_REUSED",
 									"TENANT_TELEPHONY_FINISH_V2_REQUIRED",
 							  ].includes(safe.code)
