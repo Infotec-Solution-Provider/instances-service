@@ -33,7 +33,7 @@ for (const port of (process.env.MANUAL_ATTENDANCE_TEST_PORTS || "")
 				"CREATE TABLE clientes(CODIGO INT PRIMARY KEY,OPERADOR INT) ENGINE=InnoDB",
 				"CREATE TABLE campanhas(CODIGO INT PRIMARY KEY,NOME VARCHAR(30)) ENGINE=InnoDB",
 				"CREATE TABLE resultados(CODIGO INT PRIMARY KEY,NOME VARCHAR(30),TIPO VARCHAR(8),UTILIZAR_AGENDA VARCHAR(3)) ENGINE=InnoDB",
-			"CREATE TABLE campanhas_clientes(CODIGO INT AUTO_INCREMENT PRIMARY KEY,CLIENTE INT,CAMPANHA INT,CONCLUIDO VARCHAR(3),OPERADOR INT,OPERADOR_LIGACAO INT,FONE1 VARCHAR(12),TELEFONE_LIGADO VARCHAR(12),AGENDA INT,RESULTADO INT,DT_RESULTADO DATE,DT_AGENDAMENTO DATETIME,DATA_HORA_LIG DATETIME,DATA_HORA_FIM DATETIME) ENGINE=InnoDB",
+				"CREATE TABLE campanhas_clientes(CODIGO INT AUTO_INCREMENT PRIMARY KEY,CLIENTE INT,CAMPANHA INT,CONCLUIDO VARCHAR(3),OPERADOR INT,OPERADOR_LIGACAO INT,FONE1 VARCHAR(12),TELEFONE_LIGADO VARCHAR(12),AGENDA INT,RESULTADO INT,DT_RESULTADO DATE,DT_AGENDAMENTO DATETIME,DATA_HORA_LIG DATETIME,DATA_HORA_FIM DATETIME) ENGINE=InnoDB",
 				"CREATE TABLE historico_cli(CODIGO INT AUTO_INCREMENT PRIMARY KEY,CAMPANHA VARCHAR(30),ATIVO_RECEP VARCHAR(8),OPERADOR VARCHAR(35),DATAHORA_INICIO DATETIME,DATAHORA_FIM DATETIME,RESULTADO INT,TELEFONE VARCHAR(15),OBSERVACAO TEXT,CLIENTE INT,CC_CODIGO INT) ENGINE=InnoDB",
 			];
 			for (const sql of ddl) await connection.query(sql);
@@ -87,9 +87,23 @@ for (const port of (process.env.MANUAL_ATTENDANCE_TEST_PORTS || "")
 			};
 			const receipt = await run(command);
 			assert.deepEqual(await run(command), receipt);
-			const read = { operation: "crm.attendance.manual.read", action: "receipt", operationId: command.operationId, actorId: 7, customerId: 3 };
-			assert.deepEqual(await readManualAttendance(tx, read), { status: "applied", receipt });
-			const options = await readManualAttendance(tx, { operation: read.operation, action: "options", actorId: 7, customerId: 3 });
+			const read = {
+				operation: "crm.attendance.manual.read",
+				action: "receipt",
+				operationId: command.operationId,
+				actorId: 7,
+				customerId: 3,
+			};
+			assert.deepEqual(await readManualAttendance(tx, read), {
+				status: "applied",
+				receipt,
+			});
+			const options = await readManualAttendance(tx, {
+				operation: read.operation,
+				action: "options",
+				actorId: 7,
+				customerId: 3,
+			});
 			assert.deepEqual(options.results, [{ id: 9, name: "Contato" }]);
 			await assert.rejects(
 				run({ ...command, observation: "Alterada" }),
@@ -132,6 +146,49 @@ for (const port of (process.env.MANUAL_ATTENDANCE_TEST_PORTS || "")
 				"SELECT COUNT(*) AS total FROM campanhas_clientes",
 			);
 			assert.equal(count[0].total, 2);
+			const second = await mysql.createConnection({
+				host: "127.0.0.1",
+				port,
+				user: "root",
+				password: "",
+				database,
+			});
+			try {
+				await second.query(
+					"SET @inpulse_crm_transfer_at='2026-11-20 10:00:00'",
+				);
+				const secondTx = {
+					tenant: "fixture",
+					execute: async (sql, params = []) =>
+						(await second.query(sql, params))[0],
+				};
+				const concurrent = { ...command, operationId: randomUUID() };
+				const otherRun = async () => {
+					await second.beginTransaction();
+					try {
+						const value = await createManualAttendance(
+							secondTx,
+							concurrent,
+						);
+						await second.commit();
+						return value;
+					} catch (error) {
+						await second.rollback();
+						throw error;
+					}
+				};
+				const [first, replay] = await Promise.all([
+					run(concurrent),
+					otherRun(),
+				]);
+				assert.deepEqual(first, replay);
+				const [counts] = await connection.query(
+					"SELECT COUNT(*) AS total FROM historico_cli",
+				);
+				assert.equal(counts[0].total, 2);
+			} finally {
+				await second.end();
+			}
 		} finally {
 			await connection.query(`DROP DATABASE \`${database}\``);
 			await connection.end();
