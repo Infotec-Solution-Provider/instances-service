@@ -141,6 +141,7 @@ export class TenantDatabase {
 				this.config,
 				callback,
 				operation.startsWith("crm.catalog-ordering.") ||
+					operation === "crm.attendance.manual" ||
 					operation === "crm.campaign.repair" ||
 					operation === "crm.proposal.change" ||
                     operation === "crm.schedule.correct-result" ||
@@ -150,7 +151,7 @@ export class TenantDatabase {
 					operation === "telephony.schedule.finish" ||
 					operation === "telephony.schedule.finish.v2" ||
 					operation === "telephony.runtime",
-				operation === "crm.administration.transfer" || operation === "crm.schedule.correct-result" || operation === "crm.campaign.repair" || operation === "telephony.schedule.finish.v2" || operation === "telephony.runtime",
+				operation === "crm.attendance.manual" || operation === "crm.administration.transfer" || operation === "crm.schedule.correct-result" || operation === "crm.campaign.repair" || operation === "telephony.schedule.finish.v2" || operation === "telephony.runtime",
 			);
 			outcome = "COMMITTED";
 			code = "OK";

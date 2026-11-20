@@ -1,3 +1,4 @@
+import { createManualAttendance, manualAttendanceTables, parseManualAttendance } from "../tenant-database/manual-attendance";
 import { correctScheduleResult, parseResultCorrection, resultCorrectionTables } from "../tenant-database/result-correction";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { Router } from "express";
@@ -558,6 +559,11 @@ export function createTenantTransactionsRouter(
 			return reject(429, "TENANT_TRANSACTION_BUSY");
 		nonces.set(nonce, Number(timestamp) + windowMs);
 		try {
+			if (req.body?.operation === "crm.attendance.manual") {
+				const command = parseManualAttendance(req.body);
+				const result = await database().transaction(req.params["instance"]!, command.operation, manualAttendanceTables, tx => createManualAttendance(tx, command));
+				return res.json({ data: result });
+			}
 			if (req.body?.operation === repairOperation) {
 				const command = parseRepair(req.body);
 				return res.json({ data: await database().transaction(
