@@ -13,6 +13,95 @@ export const manualAttendanceTables = [
 	"historico_cli",
 ];
 
+export async function readManualAttendance(
+	tx: TenantTransaction,
+	value: unknown,
+) {
+	const fail = (): never => {
+		throw new TenantDatabaseError("TENANT_MANUAL_ATTENDANCE_FORBIDDEN");
+	};
+	if (!value || typeof value !== "object" || Array.isArray(value))
+		return fail();
+	const input = value as Record<string, unknown>;
+	if (
+		Object.keys(input).some(
+			(k) =>
+				![
+					"operation",
+					"action",
+					"actorId",
+					"customerId",
+					"operationId",
+				].includes(k),
+		) ||
+		input["operation"] !== "crm.attendance.manual.read" ||
+		!["options", "receipt"].includes(String(input["action"]))
+	)
+		return fail();
+	if (
+		![input["actorId"], input["customerId"]].every(
+			(n) =>
+				typeof n === "number" &&
+				Number.isSafeInteger(n) &&
+				n > 0 &&
+				n <= 2147483647,
+		)
+	)
+		return fail();
+	if (
+		input["action"] === "receipt" &&
+		(typeof input["operationId"] !== "string" ||
+			!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+				input["operationId"],
+			))
+	)
+		return fail();
+	if (input["action"] === "options" && input["operationId"] !== undefined)
+		return fail();
+	const actor = (
+		await tx.execute<Record<string, unknown>[]>(
+			`SELECT ATIVO,NIVEL,${tx.tenant === "nunes" ? "SETOR" : "NULL AS SETOR"} FROM operadores WHERE CODIGO=?`,
+			[input["actorId"]],
+		)
+	)[0];
+	if (!actor || actor["ATIVO"] !== "SIM" || actor["NIVEL"] !== "ADMIN")
+		return fail();
+	const customer = (
+		await tx.execute<Record<string, unknown>[]>(
+			`SELECT CODIGO,${tx.tenant === "nunes" ? "SETOR" : "NULL AS SETOR"} FROM clientes WHERE CODIGO=?`,
+			[input["customerId"]],
+		)
+	)[0];
+	if (
+		!customer ||
+		(tx.tenant === "nunes" &&
+			(Number(actor["SETOR"]) < 1 ||
+				(Number(actor["SETOR"]) !== 3 &&
+					Number(actor["SETOR"]) !== Number(customer["SETOR"]))))
+	)
+		return fail();
+	if (input["action"] === "receipt") {
+		const rows = await tx.execute<{ result_json: string }[]>(
+			"SELECT result_json FROM crm_manual_attendance_operations WHERE operation_id=? AND actor_id=? AND customer_id=? LIMIT 1",
+			[
+				String(input["operationId"]).toLowerCase(),
+				input["actorId"],
+				input["customerId"],
+			],
+		);
+		return rows[0]
+			? { status: "applied", receipt: JSON.parse(rows[0].result_json) }
+			: { status: "not_confirmed" };
+	}
+	const campaigns = await tx.execute<unknown[]>(
+		"SELECT CODIGO AS id,NOME AS name FROM campanhas WHERE CODIGO>0 ORDER BY NOME LIMIT 1000",
+	);
+	const results = await tx.execute<unknown[]>(
+		"SELECT r.CODIGO AS id,r.NOME AS name FROM resultados r INNER JOIN crm_manual_attendance_results a ON a.result_id=r.CODIGO WHERE r.CODIGO>0 AND r.UTILIZAR_AGENDA='SIM' AND (r.TIPO IN ('ATIVO','AMBOS') OR r.TIPO IS NULL) ORDER BY r.NOME LIMIT 1000",
+	);
+	return { campaigns, results };
+}
+
 export interface ManualAttendance {
 	operation: "crm.attendance.manual";
 	operationId: string;

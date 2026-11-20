@@ -360,6 +360,18 @@ test("destination mismatch is rejected without creating a pool", async () => {
 	}
 });
 
+test("pinned physical destination is checked before opening a tenant pool", async () => {
+	const f = fixture({ resolve: async () => destination("a", { database: "other-crm" }) });
+	try {
+		await assert.rejects(f.db.transaction("a", "read", ["messages"], async () => 1, {
+			host: "127.0.0.1", port: 3306, database: "homolog-crm",
+		}), { code: "TENANT_DESTINATION_INVALID" });
+		assert.equal(f.pools.length, 0);
+	} finally {
+		await f.db.close();
+	}
+});
+
 test("pool capacity includes idle and closing pools; active destinations cannot be replaced", async () => {
 	const pools = [],
 		closing = deferred();

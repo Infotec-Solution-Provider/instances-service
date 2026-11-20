@@ -1,9 +1,16 @@
-import { createManualAttendance, manualAttendanceTables, parseManualAttendance } from "../tenant-database/manual-attendance";
+import { createManualAttendance, manualAttendanceTables, parseManualAttendance, readManualAttendance } from "../tenant-database/manual-attendance";
 import { correctScheduleResult, parseResultCorrection, resultCorrectionTables } from "../tenant-database/result-correction";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { Router } from "express";
 import { getTenantDatabase } from "../services/tenant-database.service";
 import { TenantDatabaseError } from "../tenant-database/error";
+import {
+	noActionConfirmOperation,
+	noActionOperation,
+	noActionTables,
+	parseNoActionCommand,
+	runNoAction,
+} from "../tenant-database/no-action-inactivation";
 import { parseRepair, repairOperation, repairTables, runCampaignRepair } from "../crm-campaign-repair/service";
 import { parseRuntimeCommand } from "../telephony-runtime/contract";
 import { runRuntime, afterTelephonyFinish } from "../telephony-runtime/runtime";
@@ -559,10 +566,34 @@ export function createTenantTransactionsRouter(
 			return reject(429, "TENANT_TRANSACTION_BUSY");
 		nonces.set(nonce, Number(timestamp) + windowMs);
 		try {
-			if (req.body?.operation === "crm.attendance.manual") {
-				const command = parseManualAttendance(req.body);
-				const result = await database().transaction(req.params["instance"]!, command.operation, manualAttendanceTables, tx => createManualAttendance(tx, command));
+			if (["crm.attendance.manual", "crm.attendance.manual.read"].includes(req.body?.operation)) {
+				const instance = req.params["instance"]!;
+				const expectedDatabase = instance === "homolog" ? "homolog-crm" : instance === "suprimaxxi" ? "homolog-crm-suprimaxxi" : null;
+				if (!expectedDatabase) return reject(403, "TENANT_MANUAL_ATTENDANCE_FORBIDDEN");
+				const isRead = req.body?.operation === "crm.attendance.manual.read";
+				const command = isRead ? null : parseManualAttendance(req.body);
+				const result = await database().transaction(instance, isRead ? "crm.attendance.manual.read" : "crm.attendance.manual", manualAttendanceTables, tx => command ? createManualAttendance(tx, command) : readManualAttendance(tx, req.body), { host: "127.0.0.1", port: 3306, database: expectedDatabase });
 				return res.json({ data: result });
+			}
+			if (req.body?.operation === noActionOperation) {
+				try {
+					const instance = req.params["instance"]!;
+					const expectedDatabase = instance === "homolog" ? "homolog-crm"
+						: instance === "suprimaxxi" ? "homolog-crm-suprimaxxi" : null;
+					if (!expectedDatabase) return reject(403, "TENANT_NO_ACTION_FORBIDDEN");
+					const command = parseNoActionCommand(req.body);
+					const operation = command.action === "confirm" ? noActionConfirmOperation : noActionOperation;
+					const data = await database().transaction(
+						instance, operation, noActionTables(command),
+						(tx) => runNoAction(tx, command, key),
+						{ host: "127.0.0.1", port: 3306, database: expectedDatabase },
+					);
+					return res.json({ data });
+				} catch (error) {
+					if (!(error instanceof TenantDatabaseError) || !error.code.startsWith("TENANT_NO_ACTION_")) throw error;
+					const status = error.code.endsWith("_INVALID") ? 400 : error.code.endsWith("_FORBIDDEN") ? 403 : 409;
+					return reject(status, error.code, error.outcome);
+				}
 			}
 			if (req.body?.operation === repairOperation) {
 				const command = parseRepair(req.body);

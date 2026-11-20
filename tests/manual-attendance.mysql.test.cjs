@@ -7,6 +7,7 @@ const { randomUUID } = require("node:crypto");
 const {
 	createManualAttendance,
 	parseManualAttendance,
+	readManualAttendance,
 } = require("../dist/tenant-database/manual-attendance");
 
 for (const port of (process.env.MANUAL_ATTENDANCE_TEST_PORTS || "")
@@ -31,7 +32,7 @@ for (const port of (process.env.MANUAL_ATTENDANCE_TEST_PORTS || "")
 				"CREATE TABLE operadores(CODIGO INT PRIMARY KEY,LOGIN VARCHAR(35),NOME VARCHAR(35),ATIVO VARCHAR(3),NIVEL VARCHAR(10)) ENGINE=InnoDB",
 				"CREATE TABLE clientes(CODIGO INT PRIMARY KEY,OPERADOR INT) ENGINE=InnoDB",
 				"CREATE TABLE campanhas(CODIGO INT PRIMARY KEY,NOME VARCHAR(30)) ENGINE=InnoDB",
-				"CREATE TABLE resultados(CODIGO INT PRIMARY KEY,TIPO VARCHAR(8),UTILIZAR_AGENDA VARCHAR(3)) ENGINE=InnoDB",
+				"CREATE TABLE resultados(CODIGO INT PRIMARY KEY,NOME VARCHAR(30),TIPO VARCHAR(8),UTILIZAR_AGENDA VARCHAR(3)) ENGINE=InnoDB",
 			"CREATE TABLE campanhas_clientes(CODIGO INT AUTO_INCREMENT PRIMARY KEY,CLIENTE INT,CAMPANHA INT,CONCLUIDO VARCHAR(3),OPERADOR INT,OPERADOR_LIGACAO INT,FONE1 VARCHAR(12),TELEFONE_LIGADO VARCHAR(12),AGENDA INT,RESULTADO INT,DT_RESULTADO DATE,DT_AGENDAMENTO DATETIME,DATA_HORA_LIG DATETIME,DATA_HORA_FIM DATETIME) ENGINE=InnoDB",
 				"CREATE TABLE historico_cli(CODIGO INT AUTO_INCREMENT PRIMARY KEY,CAMPANHA VARCHAR(30),ATIVO_RECEP VARCHAR(8),OPERADOR VARCHAR(35),DATAHORA_INICIO DATETIME,DATAHORA_FIM DATETIME,RESULTADO INT,TELEFONE VARCHAR(15),OBSERVACAO TEXT,CLIENTE INT,CC_CODIGO INT) ENGINE=InnoDB",
 			];
@@ -52,7 +53,7 @@ for (const port of (process.env.MANUAL_ATTENDANCE_TEST_PORTS || "")
 				"INSERT INTO operadores VALUES(7,'admin','Admin','SIM','ADMIN')",
 				"INSERT INTO clientes VALUES(3,7)",
 				"INSERT INTO campanhas VALUES(2,'Campanha')",
-				"INSERT INTO resultados VALUES(9,'ATIVO','SIM')",
+				"INSERT INTO resultados VALUES(9,'Contato','ATIVO','SIM')",
 				"INSERT INTO crm_manual_attendance_results VALUES(9)",
 				"INSERT INTO campanhas_clientes(CODIGO,CLIENTE,CONCLUIDO) VALUES(41,3,'NAO')",
 				"SET @inpulse_crm_transfer_at='2026-11-20 10:00:00'",
@@ -86,6 +87,10 @@ for (const port of (process.env.MANUAL_ATTENDANCE_TEST_PORTS || "")
 			};
 			const receipt = await run(command);
 			assert.deepEqual(await run(command), receipt);
+			const read = { operation: "crm.attendance.manual.read", action: "receipt", operationId: command.operationId, actorId: 7, customerId: 3 };
+			assert.deepEqual(await readManualAttendance(tx, read), { status: "applied", receipt });
+			const options = await readManualAttendance(tx, { operation: read.operation, action: "options", actorId: 7, customerId: 3 });
+			assert.deepEqual(options.results, [{ id: 9, name: "Contato" }]);
 			await assert.rejects(
 				run({ ...command, observation: "Alterada" }),
 				/CONFLICT/,

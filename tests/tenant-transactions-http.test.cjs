@@ -319,6 +319,35 @@ test("administration accepts only the structured signed command and owns its tab
 	]);
 });
 
+test("G24 confirmation owns its transaction tables and requires the signed command", async (t) => {
+	const f = await fixture(t, { error: new TenantDatabaseError("TENANT_NO_ACTION_TRIGGERS") });
+	const path = "/api/instances/homolog/transactions";
+	const command = {
+		operation: "crm.administration.no-action",
+		action: "confirm",
+		actorId: 99,
+		sectorId: null,
+		operationId: randomUUID(),
+		customerIds: [15],
+		version: "a".repeat(64),
+		reason: "Sem ação",
+	};
+	assert.equal((await f.send(command, { path, headers: { "content-type": "application/json" } })).status, 401);
+	assert.equal((await f.send({ ...command, tables: ["clientes"] }, { path })).status, 400);
+	assert.equal((await f.send(command, { path: "/api/instances/infotec/transactions" })).status, 403);
+	assert.equal(f.transactions.length, 0);
+	assert.deepEqual(await f.send(command, { path }), {
+		status: 409,
+		body: { code: "TENANT_NO_ACTION_TRIGGERS", outcome: "NOT_COMMITTED" },
+	});
+	assert.deepEqual(f.transactions, [{
+		instance: "homolog",
+		operation: "crm.administration.no-action.confirm",
+		tables: ["operadores", "clientes", "campanhas_clientes", "resultados", "telephony_calls",
+			"telephony_operator_state", "motivo_desativacao_cliente", "crm_no_action_inactivations"],
+	}]);
+});
+
 test("customer write locks policy then customer, keeps history in one signed batch and rejects undeclared history/other resources", async (t) => {
 	const f = await fixture(t);
 	const body = {
