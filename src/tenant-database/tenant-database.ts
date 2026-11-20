@@ -11,6 +11,7 @@ import { TenantDatabaseError } from "./error";
 import { createTenantMysqlPool } from "./mysql-pool";
 import { physicalServer, TenantPoolRegistry } from "./pool-registry";
 import { runTenantTransaction, TenantTransaction } from "./transaction";
+import { noActionConfirmOperation, noActionOperation } from "./no-action-inactivation";
 
 export class TenantDatabase {
 	private readonly admission: TenantAdmission;
@@ -146,11 +147,13 @@ export class TenantDatabase {
                     operation === "crm.schedule.correct-result" ||
 					operation === "crm.satisfaction.question.write" ||
 					operation === "crm.administration.transfer" ||
+					operation === noActionOperation ||
+					operation === noActionConfirmOperation ||
 					operation === "crm.customer.write" ||
 					operation === "telephony.schedule.finish" ||
 					operation === "telephony.schedule.finish.v2" ||
 					operation === "telephony.runtime",
-				operation === "crm.administration.transfer" || operation === "crm.schedule.correct-result" || operation === "crm.campaign.repair" || operation === "telephony.schedule.finish.v2" || operation === "telephony.runtime",
+				operation === "crm.administration.transfer" || operation === noActionConfirmOperation || operation === "crm.schedule.correct-result" || operation === "crm.campaign.repair" || operation === "telephony.schedule.finish.v2" || operation === "telephony.runtime",
 			);
 			outcome = "COMMITTED";
 			code = "OK";

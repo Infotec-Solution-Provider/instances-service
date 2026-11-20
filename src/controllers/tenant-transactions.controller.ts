@@ -3,6 +3,13 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { Router } from "express";
 import { getTenantDatabase } from "../services/tenant-database.service";
 import { TenantDatabaseError } from "../tenant-database/error";
+import {
+	noActionConfirmOperation,
+	noActionOperation,
+	noActionTables,
+	parseNoActionCommand,
+	runNoAction,
+} from "../tenant-database/no-action-inactivation";
 import { parseRepair, repairOperation, repairTables, runCampaignRepair } from "../crm-campaign-repair/service";
 import { parseRuntimeCommand } from "../telephony-runtime/contract";
 import { runRuntime, afterTelephonyFinish } from "../telephony-runtime/runtime";
@@ -558,6 +565,21 @@ export function createTenantTransactionsRouter(
 			return reject(429, "TENANT_TRANSACTION_BUSY");
 		nonces.set(nonce, Number(timestamp) + windowMs);
 		try {
+			if (req.body?.operation === noActionOperation) {
+				try {
+					const command = parseNoActionCommand(req.body);
+					const operation = command.action === "confirm" ? noActionConfirmOperation : noActionOperation;
+					const data = await database().transaction(
+						req.params["instance"]!, operation, noActionTables(command),
+						(tx) => runNoAction(tx, command, key),
+					);
+					return res.json({ data });
+				} catch (error) {
+					if (!(error instanceof TenantDatabaseError) || !error.code.startsWith("TENANT_NO_ACTION_")) throw error;
+					const status = error.code.endsWith("_INVALID") ? 400 : error.code.endsWith("_FORBIDDEN") ? 403 : 409;
+					return reject(status, error.code, error.outcome);
+				}
+			}
 			if (req.body?.operation === repairOperation) {
 				const command = parseRepair(req.body);
 				return res.json({ data: await database().transaction(
