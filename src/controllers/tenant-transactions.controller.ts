@@ -567,11 +567,16 @@ export function createTenantTransactionsRouter(
 		try {
 			if (req.body?.operation === noActionOperation) {
 				try {
+					const instance = req.params["instance"]!;
+					const expectedDatabase = instance === "homolog" ? "homolog-crm"
+						: instance === "suprimaxxi" ? "homolog-crm-suprimaxxi" : null;
+					if (!expectedDatabase) return reject(403, "TENANT_NO_ACTION_FORBIDDEN");
 					const command = parseNoActionCommand(req.body);
 					const operation = command.action === "confirm" ? noActionConfirmOperation : noActionOperation;
 					const data = await database().transaction(
-						req.params["instance"]!, operation, noActionTables(command),
+						instance, operation, noActionTables(command),
 						(tx) => runNoAction(tx, command, key),
+						{ host: "127.0.0.1", port: 3306, database: expectedDatabase },
 					);
 					return res.json({ data });
 				} catch (error) {

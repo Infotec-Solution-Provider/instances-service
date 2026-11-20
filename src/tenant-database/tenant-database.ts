@@ -54,6 +54,7 @@ export class TenantDatabase {
 		operation: string,
 		tables: readonly string[],
 		callback: (transaction: TenantTransaction) => Promise<T>,
+		expectedDestination?: Pick<TenantDestination, "host" | "port" | "database">,
 	): Promise<T> {
 		if (this.closed)
 			return Promise.reject(
@@ -84,6 +85,7 @@ export class TenantDatabase {
 			operation,
 			[...new Set(tables)],
 			callback,
+			expectedDestination,
 		);
 		this.inFlight.add(work);
 		void work.then(
@@ -97,6 +99,7 @@ export class TenantDatabase {
 		operation: string,
 		tables: readonly string[],
 		callback: (transaction: TenantTransaction) => Promise<T>,
+		expectedDestination?: Pick<TenantDestination, "host" | "port" | "database">,
 	): Promise<T> {
 		const started = Date.now();
 		let leave: (() => void) | undefined;
@@ -119,6 +122,11 @@ export class TenantDatabase {
 				destination.port > 65535
 			)
 				throw new TenantDatabaseError("TENANT_DESTINATION_INVALID");
+			if (expectedDestination && (
+				destination.host !== expectedDestination.host ||
+				destination.port !== expectedDestination.port ||
+				destination.database !== expectedDestination.database
+			)) throw new TenantDatabaseError("TENANT_DESTINATION_INVALID");
 			leave = await this.admission.enter(
 				tenant,
 				physicalServer(destination),
