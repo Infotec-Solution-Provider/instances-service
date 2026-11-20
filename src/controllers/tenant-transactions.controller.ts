@@ -961,7 +961,7 @@ export function createTenantTransactionsRouter(
 			return reject(
 				safe.code === "TENANT_TRANSACTION_INVALID_REQUEST"
 					? 400
-					: ["TENANT_IMPORT_FORBIDDEN", "TENANT_CAMPAIGN_REPAIR_FORBIDDEN"].includes(safe.code)
+					: ["TENANT_IMPORT_FORBIDDEN", "TENANT_CAMPAIGN_REPAIR_FORBIDDEN", "TENANT_MANUAL_ATTENDANCE_FORBIDDEN"].includes(safe.code)
 						? 403
 						: safe.code === "TENANT_CAMPAIGN_REPAIR_NOT_FOUND"
 							? 404
@@ -969,6 +969,7 @@ export function createTenantTransactionsRouter(
 									"TENANT_TRANSACTION_AFFECTED_ROWS",
 									"TENANT_IMPORT_DUPLICATE",
 									"TENANT_CAMPAIGN_REPAIR_CHANGED",
+									"TENANT_MANUAL_ATTENDANCE_CONFLICT",
 									"TENANT_IMPORT_OPERATION_REUSED",
 									"TENANT_TELEPHONY_FINISH_V2_REQUIRED",
 							  ].includes(safe.code)
