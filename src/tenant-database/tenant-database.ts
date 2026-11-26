@@ -12,6 +12,7 @@ import { createTenantMysqlPool } from "./mysql-pool";
 import { physicalServer, TenantPoolRegistry } from "./pool-registry";
 import { runTenantTransaction, TenantTransaction } from "./transaction";
 import { noActionConfirmOperation, noActionOperation } from "./no-action-inactivation";
+import { scheduleCreateOperation } from "./schedule-create";
 
 export class TenantDatabase {
 	private readonly admission: TenantAdmission;
@@ -160,6 +161,7 @@ export class TenantDatabase {
 					operation === noActionConfirmOperation ||
 					operation === "crm.customer.write" ||
 					operation === "telephony.schedule.finish" ||
+					operation === scheduleCreateOperation ||
 					operation === "telephony.schedule.finish.v2" ||
 					operation === "telephony.runtime",
 				operation === "crm.attendance.manual" || operation === "crm.administration.transfer" || operation === noActionConfirmOperation || operation === "crm.schedule.correct-result" || operation === "crm.campaign.repair" || operation === "telephony.schedule.finish.v2" || operation === "telephony.runtime",

@@ -1,5 +1,6 @@
 import { createManualAttendance, manualAttendanceTables, parseManualAttendance, readManualAttendance } from "../tenant-database/manual-attendance";
 import { correctScheduleResult, parseResultCorrection, resultCorrectionTables } from "../tenant-database/result-correction";
+import { createSchedule, parseScheduleCreate, scheduleCreateOperation, scheduleCreateTables } from "../tenant-database/schedule-create";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { Router } from "express";
 import { getTenantDatabase } from "../services/tenant-database.service";
@@ -566,6 +567,14 @@ export function createTenantTransactionsRouter(
 			return reject(429, "TENANT_TRANSACTION_BUSY");
 		nonces.set(nonce, Number(timestamp) + windowMs);
 		try {
+			if (req.body?.operation === scheduleCreateOperation) {
+				const command = parseScheduleCreate(req.body);
+				const data = await database().transaction(
+					req.params["instance"]!, scheduleCreateOperation, scheduleCreateTables,
+					tx => createSchedule(tx, command),
+				);
+				return res.status(201).json({ data });
+			}
 			if (["crm.attendance.manual", "crm.attendance.manual.read"].includes(req.body?.operation)) {
 				const instance = req.params["instance"]!;
 				const expectedDatabase = instance === "homolog" ? "homolog-crm" : instance === "suprimaxxi" ? "homolog-crm-suprimaxxi" : null;
@@ -958,6 +967,12 @@ export function createTenantTransactionsRouter(
 							"TENANT_TRANSACTION_FAILED",
 							"UNKNOWN",
 						);
+			if (safe.code.startsWith("TENANT_SCHEDULE_CREATE_")) {
+				const status = safe.code.endsWith("_INVALID") ? 400
+					: safe.code.endsWith("_FORBIDDEN") ? 403
+					: safe.code.endsWith("_WRITE") ? 503 : 409;
+				return reject(status, safe.code, safe.outcome);
+			}
 			return reject(
 				safe.code === "TENANT_TRANSACTION_INVALID_REQUEST"
 					? 400
