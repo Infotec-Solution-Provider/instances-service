@@ -20,6 +20,14 @@ import { parseFinishV2, FinishV2Error } from "../telephony-finish-v2/contract";
 import { finishTelephonyV2, finishV2Tables } from "../telephony-finish-v2/finish";
 import type { TenantDatabase } from "../tenant-database/tenant-database";
 import { synchronizeCustomerPhones } from "../services/customer-phone-sync";
+import {
+	customerAuditFields,
+	customerAuditTables,
+	prepareCustomerAudit,
+	readCustomerAuditValues,
+	writeCustomerAudit,
+	type CustomerAuditRequest,
+} from "../services/customer-change-audit";
 import { validateSatisfactionEffects } from "../services/satisfaction-effect";
 import {
 	parseImportReceipt,
@@ -84,6 +92,7 @@ interface Batch {
 	campaignId?: number;
 	scheduleId?: number;
 	customerId?: number;
+	customerAudit?: CustomerAuditRequest;
 	syncPhones?: boolean;
 	importReceipt?: CustomerImportReceipt;
 	questionId?: number;
@@ -100,6 +109,9 @@ function customerBatch(batch: Record<string, unknown>): Batch {
 		batch["importReceipt"] === undefined
 			? undefined
 			: parseImportReceipt(batch["importReceipt"]);
+	const auditActorId = batch["auditActorId"];
+	if (auditActorId !== undefined && (typeof auditActorId !== "number" || !Number.isInteger(auditActorId)
+		|| auditActorId < 1 || auditActorId > 2147483647 || (receipt && auditActorId !== receipt.actorId))) return invalid();
 	const permitted = new Set([
 		"clientes",
 		"parametros",
@@ -121,6 +133,7 @@ function customerBatch(batch: Record<string, unknown>): Batch {
 				![
 					"operation",
 					"customerId",
+					"auditActorId",
 					"syncPhones",
 					"importReceipt",
 					"tables",
@@ -215,9 +228,17 @@ function customerBatch(batch: Record<string, unknown>): Batch {
 			))
 	)
 		return invalid();
+	const customerId = Number(batch["customerId"]);
+	let customerAudit: CustomerAuditRequest | undefined;
+	if (auditActorId !== undefined) {
+		const fields = customerAuditFields(statements[0]!.sql, statements[0]!.params, customerId);
+		if (!fields) return invalid();
+		customerAudit = { actorId: auditActorId, fields };
+	}
 	return {
 		operation: "crm.customer.write",
-		customerId: Number(batch["customerId"]),
+		customerId,
+		...(customerAudit ? { customerAudit } : {}),
 		syncPhones: batch["syncPhones"] === true,
 		...(receipt ? { importReceipt: receipt } : {}),
 		tables: [...new Set(batch["tables"] as string[])],
@@ -701,6 +722,8 @@ export function createTenantTransactionsRouter(
 						mutated.push("fones_campanha_cli");
 					if (batch.importReceipt)
 						mutated.push("crm_import_receipts");
+					const customerAudit = batch.customerAudit && await prepareCustomerAudit(tx, batch.customerAudit);
+					if (customerAudit) mutated.push(...customerAuditTables);
 					if (batch.operation === "crm.proposal.change")
 						mutated.splice(
 							0,
@@ -860,6 +883,7 @@ export function createTenantTransactionsRouter(
 						}
 					}
 					const results: unknown[] = [];
+					let customerBeforeWrite: Awaited<ReturnType<typeof readCustomerAuditValues>> | undefined;
 					if (batch.operation === "crm.customer.write") {
 						// All web customer writers serialize before policy/duplicate predicates.
 						const policy = await tx.execute<unknown[]>(
@@ -880,14 +904,16 @@ export function createTenantTransactionsRouter(
 								];
 						}
 						if (batch.customerId) {
-							const rows = await tx.execute<unknown[]>(
-								"SELECT CODIGO FROM clientes WHERE CODIGO=? FOR UPDATE",
-								[batch.customerId],
-							);
-							if (rows.length !== 1)
-								throw new TenantDatabaseError(
-									"TENANT_TRANSACTION_AFFECTED_ROWS",
+							if (customerAudit) {
+								customerBeforeWrite = await readCustomerAuditValues(tx, customerAudit.fields, batch.customerId);
+							} else {
+								const rows = await tx.execute<unknown[]>(
+									"SELECT CODIGO FROM clientes WHERE CODIGO=? FOR UPDATE",
+									[batch.customerId],
 								);
+								if (rows.length !== 1)
+									throw new TenantDatabaseError("TENANT_TRANSACTION_AFFECTED_ROWS");
+							}
 						}
 					}
 					let historyId: number | undefined;
@@ -954,6 +980,10 @@ export function createTenantTransactionsRouter(
 							batch.importReceipt,
 							customerId,
 						);
+					}
+					if (customerAudit) {
+						const customerId = batch.customerId || (results[0] as { insertId?: number }).insertId;
+						await writeCustomerAudit(tx, customerAudit, Number(customerId), customerBeforeWrite);
 					}
 					return results;
 				},
