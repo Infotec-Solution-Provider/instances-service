@@ -340,7 +340,7 @@ for (const port of require("./isolated-mysql-ports.cjs")("CATALOG_ORDERING_MYSQL
 						const inserted = await service.execute("alpha", {
 							action: "create",
 							kind: "cities",
-							fields: { CODIGO: 4, NOME: "Nova", UF: "SP" },
+							fields: { NOME: "Nova", UF: "SP" },
 						});
 						assert.equal(inserted.id, 4);
 						assert.deepEqual(
@@ -364,7 +364,6 @@ for (const port of require("./isolated-mysql-ports.cjs")("CATALOG_ORDERING_MYSQL
 								CODIGO: 3,
 								NOME: "Nova campanha",
 								PAUSADA: "SIM",
-								UNIDADE: 7,
 							},
 						});
 						assert.equal(

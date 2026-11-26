@@ -324,7 +324,7 @@ export class CatalogOrderingService {
 				if (body["action"] === "read") return before.value;
 				if (body["action"] === "create") {
 					const fields = object(body["fields"], spec.fields) as Row;
-					if (kind === "campaigns" && fields["CODIGO"] === undefined)
+					if ((kind === "campaigns" || kind === "cities") && fields["CODIGO"] === undefined)
 						fields["CODIGO"] = next(before.data, "CODIGO");
 					if (kind === "campaigns" && Number(fields["UNIDADE"]) > 0)
 						return fail("TENANT_ORDERING_COMPOSITION_PENDING");
