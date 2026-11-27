@@ -10,6 +10,7 @@ import {
 } from "./contract";
 
 type Row = Record<string, string | number | null>;
+const REDIAL_AGENDA = -100;
 export const finishV2Tables = [
 	"telephony_finish_policy",
 	"telephony_finish_operations",
@@ -482,9 +483,7 @@ export async function finishTelephonyV2(
 		const priority = enabled(result["PRIORIDADE"]) || Boolean(c.priority);
 		const agenda =
 			action === 1
-				? priority
-					? -200
-					: -100
+				? REDIAL_AGENDA
 				: action === 8
 					? -240
 					: priority
@@ -611,8 +610,8 @@ export async function finishTelephonyV2(
 			Number(latest["OPERADOR_CRIACAO"]) === actorId
 		)
 			await tx.execute(
-				"UPDATE campanhas_clientes SET OPERADOR=0,FIDELIZA=NULL WHERE CLIENTE=? AND CONCLUIDO='NAO'",
-				[customer["CODIGO"]],
+				"UPDATE campanhas_clientes SET OPERADOR=0,FIDELIZA=NULL WHERE CLIENTE=? AND CONCLUIDO='NAO' AND (AGENDA IS NULL OR AGENDA<>?)",
+				[customer["CODIGO"], REDIAL_AGENDA],
 			);
 	}
 	await recompose(tx, customer, result, params, actorId, now);
@@ -885,7 +884,7 @@ async function recompose(
 ) {
 	const cid = customer["CODIGO"];
 	const guard =
-		"cc.CLIENTE=? AND cc.CONCLUIDO='NAO' AND cc.OPERADOR<>-2 AND cc.AGENDA NOT IN (-250,-260,-270,-240) AND ca.TIPO<>'ATIVOS'";
+		`cc.CLIENTE=? AND cc.CONCLUIDO='NAO' AND cc.OPERADOR<>-2 AND cc.AGENDA NOT IN (-250,-260,-270,-240,${REDIAL_AGENDA}) AND ca.TIPO<>'ATIVOS'`;
 	const before = await tx.execute<Row[]>(
 		`SELECT cc.CODIGO,cc.OPERADOR,cc.FIDELIZA FROM campanhas_clientes cc INNER JOIN campanhas ca ON ca.CODIGO=cc.CAMPANHA WHERE ${guard} ORDER BY cc.CODIGO FOR UPDATE`,
 		[cid],

@@ -306,17 +306,19 @@ for (const port of ports)
 						"UPDATE resultados SET COD_ACAO=1,FIDELIZARCOTACAO='NAO',ECONTATO='NAO'",
 					);
 					await conn.query("UPDATE clientes SET OPERADOR=8");
+					await conn.query("UPDATE parametros SET CARTEIRA_FIXA_OPERADOR='S'");
 					const receipt = await run(
-						input({ redialPhone: "51988888888" }),
+						input({ redialPhone: "51988888888", priority: true }),
 					);
 					const [[row]] = await conn.query(
-						"SELECT OPERADOR,FIDELIZA,FONE1,FONE2 FROM campanhas_clientes WHERE CODIGO=?",
+						"SELECT CLIENTE,OPERADOR,AGENDA,FIDELIZA,FONE1,FONE2,CONCLUIDO,DT_AGENDAMENTO FROM campanhas_clientes WHERE CODIGO=?",
 						[receipt.successorScheduleId],
 					);
-					assert.equal(row.OPERADOR, 7);
-					assert.equal(row.FIDELIZA, "S");
-					assert.equal(row.FONE1, "51988888888");
-					assert.equal(row.FONE2, "");
+					assert.notEqual(receipt.successorScheduleId, 41);
+					assert.deepEqual(row, {
+						CLIENTE: 3, OPERADOR: 7, AGENDA: -100, FIDELIZA: "S", FONE1: "51988888888",
+						FONE2: "", CONCLUIDO: "NAO", DT_AGENDAMENTO: "2026-11-13 10:00:00",
+					});
 				},
 			);
 			await t.test(
