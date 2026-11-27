@@ -73,6 +73,8 @@ export function createCatalogOrderingRouter(
 									"TENANT_DUPLICATE_KEY",
 									"TENANT_ORDERING_SCOPE_UNAVAILABLE",
 									"TENANT_ORDERING_UNIT_UNAVAILABLE",
+									"TENANT_LOCALITY_ORDER_UNMANAGED",
+									"TENANT_LOCALITY_REVIEW_REQUIRED",
 							  ].includes(safe.code)
 							? 409
 							: 503,

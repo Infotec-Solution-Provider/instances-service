@@ -34,9 +34,10 @@ export async function associateDddCities(
 	tenant: string,
 	input: unknown,
 ) {
-	const body = object(input, ["action", "ddd", "uf", "actorId", "links"]);
+	const body = object(input, ["action", "ddd", "uf", "actorId", "links", "useIbge"]);
 	if (
 		body["action"] !== "phone-area-associate" ||
+		(body["useIbge"] !== undefined && body["useIbge"] !== true) ||
 		typeof body["ddd"] !== "string" ||
 		!/^[1-9]\d$/.test(body["ddd"]) ||
 		typeof body["uf"] !== "string" ||
@@ -53,6 +54,8 @@ export async function associateDddCities(
 	const ddd = body["ddd"],
 		uf = body["uf"],
 		actor = Number(body["actorId"]);
+	const useIbge = body["useIbge"] === true;
+	const linksTable = useIbge ? "crm_ddd_municipality_links" : "crm_ddd_city_links";
 	const links: Link[] = body["links"].map((value) => {
 		const link = object(value, ["cityId", "expectedName", "providerCity"]),
 			cityId = Number(link["cityId"]);
@@ -78,7 +81,7 @@ export async function associateDddCities(
 	return database.transaction(
 		tenant,
 		"crm.ddd-coverage.associate",
-		["fone_areas", "cidades", "crm_ddd_city_links"],
+		["fone_areas", useIbge ? "crm_municipalities" : "cidades", linksTable],
 		async (tx) => {
 			const metadata = await tx.execute<
 				{
@@ -88,8 +91,7 @@ export async function associateDddCities(
 					COLUMN_KEY: string;
 				}[]
 			>(
-				"SELECT COLUMN_NAME,DATA_TYPE,CHARACTER_MAXIMUM_LENGTH,COLUMN_KEY FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='crm_ddd_city_links'",
-				[],
+				`SELECT COLUMN_NAME,DATA_TYPE,CHARACTER_MAXIMUM_LENGTH,COLUMN_KEY FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='${linksTable}'`,
 			);
 			const column = (key: string, type: string, length = 0) =>
 				metadata.some(
@@ -114,8 +116,7 @@ export async function associateDddCities(
 			)
 				return fail("TENANT_ORDERING_SCHEMA_UNAVAILABLE");
 			const triggers = await tx.execute<unknown[]>(
-				"SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE() AND EVENT_OBJECT_TABLE='crm_ddd_city_links' LIMIT 1",
-				[],
+				`SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE() AND EVENT_OBJECT_TABLE='${linksTable}' LIMIT 1`,
 			);
 			if (triggers.length)
 				return fail("TENANT_TRANSACTION_UNREVIEWED_TRIGGERS");
@@ -128,7 +129,9 @@ export async function associateDddCities(
 			const cities = await tx.execute<
 				{ CODIGO: number; NOME: string; UF: string }[]
 			>(
-				`SELECT CODIGO,NOME,UF FROM cidades WHERE CODIGO IN (${links.map(() => "?").join(",")}) ORDER BY CODIGO FOR UPDATE`,
+				useIbge
+					? `SELECT id AS CODIGO,name AS NOME,uf AS UF FROM crm_municipalities WHERE id IN (${links.map(() => "?").join(",")}) ORDER BY id FOR UPDATE`
+					: `SELECT CODIGO,NOME,UF FROM cidades WHERE CODIGO IN (${links.map(() => "?").join(",")}) ORDER BY CODIGO FOR UPDATE`,
 				links.map((link) => link.cityId),
 			);
 			if (
@@ -148,7 +151,7 @@ export async function associateDddCities(
 			const previous = await tx.execute<
 				{ city_id: number; uf: string }[]
 			>(
-				"SELECT city_id,uf FROM crm_ddd_city_links WHERE ddd=? ORDER BY city_id LIMIT 10001 FOR UPDATE",
+				`SELECT city_id,uf FROM ${linksTable} WHERE ddd=? ORDER BY city_id LIMIT 10001 FOR UPDATE`,
 				[ddd],
 			);
 			if (
@@ -161,7 +164,9 @@ export async function associateDddCities(
 			);
 			if (pending.length) {
 				const result = await tx.execute<{ affectedRows: number }>(
-					`INSERT INTO crm_ddd_city_links (ddd,city_id,uf,provider_city,created_by) VALUES ${pending.map(() => "(?,?,?,?,?)").join(",")}`,
+					useIbge
+						? `INSERT INTO ${linksTable} (ddd,city_id,uf,provider_city,created_by,created_at) VALUES ${pending.map(() => "(?,?,?,?,?,CURRENT_TIMESTAMP)").join(",")}`
+						: `INSERT INTO ${linksTable} (ddd,city_id,uf,provider_city,created_by) VALUES ${pending.map(() => "(?,?,?,?,?)").join(",")}`,
 					pending.flatMap((link) => [
 						ddd,
 						link.cityId,

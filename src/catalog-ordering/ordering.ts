@@ -29,9 +29,21 @@ export function parseOrder(input: unknown): OrderCriterion[] {
 		throw new Error("INVALID_ORDER_CRITERIA");
 	return input as OrderCriterion[];
 }
-export function compileOrder(
+const customerUf = "CONVERT(UPPER(TRIM(c_.ESTADO)) USING utf8mb4) COLLATE utf8mb4_unicode_ci";
+const customerCity = "CONVERT(TRIM(c_.CIDADE) USING utf8mb4) COLLATE utf8mb4_unicode_ci";
+const addressMatch = `m.uf=${customerUf} AND m.name=${customerCity}`;
+const municipality = `COALESCE((SELECT m.id FROM crm_municipalities m WHERE m.id=c_.COD_MUNICIPIO_IBGE AND ${addressMatch}),(SELECT IF(COUNT(*)=1,MIN(m.id),NULL) FROM crm_municipalities m WHERE ${addressMatch}))`;
+const cityRank = (scope: string) =>
+	`COALESCE((SELECT p.priority FROM crm_locality_priorities p WHERE p.scope=${scope} AND p.locality=CAST(${municipality} AS CHAR CHARACTER SET ascii)),999999999) ASC`;
+const localityExpressions = {
+	CIDADES: cityRank("CONVERT(UPPER(TRIM(c_.ESTADO)) USING ascii)"),
+	ESTADOS: "COALESCE((SELECT p.priority FROM crm_locality_priorities p WHERE p.scope='states' AND p.locality=CONVERT(UPPER(TRIM(c_.ESTADO)) USING ascii)),9999999) ASC",
+} as const;
+export const localityOrderMarker = "/* crm-localities:v1 */ ";
+export function orderTerms(
 	input: OrderCriterion[],
 	cityMode: "S" | "N" = "N",
+	localities = false,
 ) {
 	let geographic = false;
 	const expressions: string[] = [];
@@ -42,11 +54,21 @@ export function compileOrder(
 			(key === "CIDADES" || key === "ESTADOS")
 		) {
 			expressions.push(
-				"COALESCE((SELECT MAX(ct.ORDEMCIDADE) FROM cidades ct WHERE ct.NOME=c_.CIDADE AND ct.UF=c_.ESTADO),999999999) ASC",
+				localities ? cityRank("'national'") :
+					"COALESCE((SELECT MAX(ct.ORDEMCIDADE) FROM cidades ct WHERE ct.NOME=c_.CIDADE AND ct.UF=c_.ESTADO),999999999) ASC",
 			);
 			geographic = true;
 		}
-		expressions.push(orderExpressions[key]);
+		expressions.push(localities && (key === "CIDADES" || key === "ESTADOS") ?
+			localityExpressions[key] : orderExpressions[key]);
 	}
-	return [...expressions, "cc.CODIGO ASC"].join(",");
+	return expressions;
+}
+export function compileOrder(
+	input: OrderCriterion[],
+	cityMode: "S" | "N" = "N",
+	localities = false,
+) {
+	const order = [...orderTerms(input, cityMode, localities), "cc.CODIGO ASC"].join(",");
+	return localities ? localityOrderMarker + order : order;
 }

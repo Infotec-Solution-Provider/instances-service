@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import type { TenantDatabase } from "../tenant-database/tenant-database";
 import type { TenantTransaction } from "../tenant-database/transaction";
 import { TenantDatabaseError } from "../tenant-database/error";
-import { compileOrder, parseOrder, orderExpressions } from "./ordering";
+import { compileOrder, parseOrder, orderExpressions, localityOrderMarker } from "./ordering";
+import { LocalityOrderingService } from "./localities";
 import { CrmUnitsService } from "../crm-units/service";
 import { writePhoneArea } from "./phone-areas";
 import { associateDddCities } from "./ddd-coverage";
@@ -245,6 +246,9 @@ export class CatalogOrderingService {
 		private readonly database: Pick<TenantDatabase, "transaction">,
 	) {}
 	async execute(tenant: string, input: unknown): Promise<unknown> {
+		if (input && typeof input === "object" && "action" in input &&
+			typeof input.action === "string" && input.action.startsWith("localities-"))
+			return new LocalityOrderingService(this.database).execute(tenant, input as Record<string, unknown>);
 		if (
 			input &&
 			typeof input === "object" &&
@@ -461,8 +465,7 @@ export class CatalogOrderingService {
 			"SEQUENCIADEORDENACAO",
 			"ORDENACAO_APENAS_CIDADE",
 		]);
-		const sql = compileOrder(criteria, body["cityMode"]),
-			sequence = criteria.join(",");
+		const mode = body["cityMode"], sequence = criteria.join(",");
 		return this.database.transaction(
 			tenant,
 			"crm.catalog-ordering.criteria",
@@ -476,6 +479,8 @@ export class CatalogOrderingService {
 					)
 				)
 					return fail("TENANT_ORDERING_CHANGED");
+				const localities = typeof current["ORDERBY"] === "string" && current["ORDERBY"].startsWith(localityOrderMarker);
+				const sql = compileOrder(criteria, mode, localities);
 				await tx.execute(
 					"UPDATE parametros SET ORDERBY=?,SEQUENCIADEORDENACAO=?,ORDENACAO_APENAS_CIDADE=? WHERE CODIGO=?",
 					[sql, sequence, body["cityMode"], current["CODIGO"]],

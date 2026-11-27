@@ -10,6 +10,9 @@ class GeoController {
 
 		this.router.get("/api/instances/geo/states", this.getStates);
 		this.router.get("/api/instances/geo/states/:uf/cities", this.getCitiesByState);
+		this.router.get("/api/instances/geo/municipalities", async (_req, res) =>
+			res.json({ data: await GeoCacheService.getMunicipalities() }),
+		);
 	}
 
 	private async getStates(_: Request, res: Response): Promise<Response> {

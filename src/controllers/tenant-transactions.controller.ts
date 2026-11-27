@@ -20,6 +20,7 @@ import { parseFinishV2, FinishV2Error } from "../telephony-finish-v2/contract";
 import { finishTelephonyV2, finishV2Tables } from "../telephony-finish-v2/finish";
 import type { TenantDatabase } from "../tenant-database/tenant-database";
 import { synchronizeCustomerPhones } from "../services/customer-phone-sync";
+import { synchronizeCustomerMunicipality } from "../services/customer-municipality";
 import {
 	customerAuditFields,
 	customerAuditTables,
@@ -969,6 +970,11 @@ export function createTenantTransactionsRouter(
 							batch.customerId ||
 							(results[0] as { insertId?: number }).insertId;
 						await synchronizeCustomerPhones(tx, Number(customerId));
+					}
+					if (batch.operation === "crm.customer.write" &&
+						(!batch.customerId || /`(?:CIDADE|ESTADO)`/.test(batch.statements[0]?.sql ?? ""))) {
+						const customerId = batch.customerId || (results[0] as { insertId?: number }).insertId;
+						await synchronizeCustomerMunicipality(tx, Number(customerId));
 					}
 					if (batch.importReceipt) {
 						const customerId = Number(
