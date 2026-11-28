@@ -4,6 +4,9 @@ import validateDto from "inpulse-crm/utils/src/validateDto";
 import { CreateInstanceDto } from "../dtos/create-instance.dto";
 import InstancesService from "../services/instances.service";
 import { NotFoundError } from "@rgranatodutra/http-errors";
+import AuthService from "../services/auth.service";
+import { inspectInternalTransport } from "../utils/internal-transport";
+import { publicInstanceDto } from "../utils/public-catalog-dto";
 
 class InstancesController {
 	public readonly router: core.Router;
@@ -13,6 +16,7 @@ class InstancesController {
 
 		this.router.post(
 			"/api/instances",
+			AuthService.validateTokenMiddleware,
 			validateDto(CreateInstanceDto),
 			this.create,
 		);
@@ -29,12 +33,13 @@ class InstancesController {
 		});
 	}
 
-	private async list(_: Request, res: Response): Promise<Response> {
+	private async list(req: Request, res: Response): Promise<Response> {
 		const allInstances = await InstancesService.list();
 
 		return res.status(200).json({
 			message: "Instâncias listadas com sucesso!",
-			data: allInstances,
+			data: inspectInternalTransport(req).trustedInternal || AuthService.hasValidCatalogAdminToken(req.headers.authorization)
+				? allInstances : allInstances.map(publicInstanceDto),
 		});
 	}
 
@@ -49,7 +54,8 @@ class InstancesController {
 
 		return res.status(200).json({
 			message: `Instância "${findInstance.name}" encontrada com sucesso!`,
-			data: findInstance,
+			data: inspectInternalTransport(req).trustedInternal || AuthService.hasValidCatalogAdminToken(req.headers.authorization)
+				? findInstance : publicInstanceDto(findInstance),
 		});
 	}
 }

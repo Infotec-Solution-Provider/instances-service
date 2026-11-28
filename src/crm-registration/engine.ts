@@ -4,7 +4,7 @@ import type {TenantTransaction} from "../tenant-database/transaction";
 import type {TenantDatabase} from "../tenant-database/tenant-database";
 import {synchronizeCustomerPhones} from "../services/customer-phone-sync";
 import type {CrmRegistrationConfig} from "./config";
-import {contactColumns,id,invalid,object,parseCustomerBatch,values,type CrmOperation,type Row,type Value} from "./contract";
+import {contactColumns,id,invalid,isSupervisorPatchKind,mayRunRegistration,object,parseCustomerBatch,values,type CrmOperation,type Row,type Value} from "./contract";
 
 const writtenTables=["clientes","contatos","clientes_marcas","motivo_desativacao_cliente","fones_campanha_cli","alteracoes_clientes","_log","_logdetalhe","crm_registration_receipts"];
 const baseTables=[...writtenTables,"campanhas","operadores","parametros","segmentos","transferencia_clientes","transferencia_clientes_itens","marcas"];
@@ -22,7 +22,22 @@ async function validateLedger(tx:TenantTransaction){
  if(columns.length!==names.length||columns.some((r,i)=>r['COLUMN_NAME']!==names[i]||r['IS_NULLABLE']!=='NO')||columns[0]?.['COLUMN_TYPE']!=='char(36)'||columns[0]?.['COLUMN_KEY']!=='PRI'||columns[0]?.['COLLATION_NAME']!=='ascii_bin'||!/^int(?:\(11\))?$/.test(String(columns[1]?.['COLUMN_TYPE']))||columns[2]?.['COLUMN_TYPE']!=='varchar(40)'||columns[3]?.['COLUMN_TYPE']!=='char(64)'||columns[3]?.['COLLATION_NAME']!=='ascii_bin'||columns[4]?.['COLUMN_TYPE']!=='longtext'||columns[5]?.['COLUMN_TYPE']!=='datetime')return fail('TENANT_REGISTRATION_LEDGER_UNAVAILABLE');
 }
 async function lockPolicy(tx:TenantTransaction){const p=await rows(tx,'SELECT CODIGO FROM parametros ORDER BY CODIGO LIMIT 2 FOR UPDATE');if(p.length!==1)return fail('TENANT_CUSTOMER_POLICY_UNAVAILABLE');}
-async function existing(tx:TenantTransaction,op:CrmOperation){const record=(await rows(tx,'SELECT actor_id,kind,request_hash,result_json FROM crm_registration_receipts WHERE operation_id=? FOR UPDATE',[op.operationId]))[0];if(!record)return null;if(Number(record['actor_id'])!==op.actorId||(op.requestHash!==undefined&&record['request_hash']!==op.requestHash))return fail('TENANT_REGISTRATION_OPERATION_REUSED');try{return object(JSON.parse(String(record['result_json'])));}catch{return fail('TENANT_REGISTRATION_LEDGER_UNAVAILABLE');}}
+async function assertSupervisor(tx: TenantTransaction, actorId: number) {
+ const found = await rows(tx, "SELECT CODIGO FROM operadores WHERE CODIGO=? AND ATIVO='SIM' AND NIVEL='ADMIN' FOR UPDATE", [actorId]);
+ if (found.length !== 1) return fail('TENANT_REGISTRATION_ACTOR_UNAVAILABLE');
+}
+async function existing(tx:TenantTransaction, op:CrmOperation, pilotId:number) {
+ const record=(await rows(tx,'SELECT actor_id,kind,request_hash,result_json FROM crm_registration_receipts WHERE operation_id=? FOR UPDATE',[op.operationId]))[0];
+ if(!record) return null;
+ const customerCreate = record['kind'] === 'customer.create' && (op.kind === 'customer.create' || op.kind === 'customer.receipt');
+ const supervisorPatch = op.actorRole === "ADMIN" && isSupervisorPatchKind(record['kind']) &&
+  (op.kind === record['kind'] || op.kind === 'customer.receipt');
+ if(Number(record['actor_id'])!==op.actorId ||
+    (op.actorId!==pilotId && !customerCreate && !supervisorPatch) ||
+    (op.requestHash!==undefined && record['request_hash']!==op.requestHash)) return fail('TENANT_REGISTRATION_OPERATION_REUSED');
+ if (op.actorId !== pilotId && op.action === 'receipt' && supervisorPatch) await assertSupervisor(tx, op.actorId);
+ try{return object(JSON.parse(String(record['result_json'])));}catch{return fail('TENANT_REGISTRATION_LEDGER_UNAVAILABLE');}
+}
 const acknowledgement=(r:Row)=>({affectedRows:Number(r['affectedRows']),...(Number.isSafeInteger(r['insertId'])&&Number(r['insertId'])>0?{insertId:Number(r['insertId'])}:{})});
 function receipt(op:CrmOperation,entity:string,customerId:number,targetId:number){return{operationId:op.operationId,outcome:'COMMITTED',status:'committed',retryAllowed:false,result:{entity,customerId,id:targetId}};}
 async function save(tx:TenantTransaction,op:CrmOperation,result:Row){await tx.execute('INSERT INTO crm_registration_receipts(operation_id,actor_id,kind,request_hash,result_json,created_at) VALUES(?,?,?,?,?,UTC_TIMESTAMP())',[op.operationId,op.actorId,op.kind,op.requestHash!,JSON.stringify(result)]);}
@@ -63,11 +78,18 @@ async function structuralSingle(tx:TenantTransaction,op:CrmOperation){
  if(Number(result['affectedRows'])!==1)return fail('TENANT_TRANSACTION_AFFECTED_ROWS');const ack=acknowledgement(result);if(creating)ack.insertId=targetId;return{acks:[ack],receipt:receipt(op,op.entity,op.customerId,targetId)};
 }
 export async function executeCrmRegistration(tx:TenantTransaction,op:CrmOperation,profile:CrmRegistrationConfig){
- if(op.instance!=='odim'||op.actorId!==534||profile.instance!=='odim'||profile.actorId!==534)return invalid();
- await lockPolicy(tx);await validateLedger(tx);const old=await existing(tx,op);if(old)return op.action==='receipt'?old['receipt']:old['acks'];
+ if(op.instance!=='odim'||profile.instance!=='odim'||!mayRunRegistration(op,profile.actorId))return invalid();
+ await lockPolicy(tx);await validateLedger(tx);
+ const supervisorPatch = op.actorId !== profile.actorId && op.action !== 'receipt' && isSupervisorPatchKind(op.kind);
+ if (supervisorPatch) await assertSupervisor(tx, op.actorId);
+ const old=await existing(tx,op,profile.actorId);if(old)return op.action==='receipt'?old['receipt']:old['acks'];
  if(op.action==='receipt')return{operationId:op.operationId,outcome:'NOT_COMMITTED',status:'not_found',retryAllowed:false};
- const actor=await rows(tx,'SELECT CODIGO,ATIVO FROM operadores WHERE CODIGO=? FOR UPDATE',[534]);if(actor.length!==1||actor[0]!['ATIVO']!=='SIM')return fail('TENANT_REGISTRATION_ACTOR_UNAVAILABLE');await reviewedTriggers(tx,profile);
+ if (!supervisorPatch) {
+  const actor=await rows(tx,'SELECT CODIGO,ATIVO FROM operadores WHERE CODIGO=? FOR UPDATE',[op.actorId]);
+  if(actor.length!==1||actor[0]!['ATIVO']!=='SIM')return fail('TENANT_REGISTRATION_ACTOR_UNAVAILABLE');
+ }
+ await reviewedTriggers(tx,profile);
  if(op.action==='preflight')return{ready:true,instance:'odim',actorId:534,ledger:true,reviewedTriggerCount:profile.reviewedTriggers.length,crmWrites:0};
  const result=op.action==='batch'?await customer(tx,op,profile):await structuralSingle(tx,op);await save(tx,op,result);return result.acks;
 }
-export async function runCrmRegistration(database:TenantDatabase,op:CrmOperation,profile:CrmRegistrationConfig){const extra=op.action==='batch'?parseCustomerBatch(op.input).tables:[];return database.transaction('odim','crm.registration.write',[...new Set([...baseTables,...extra])],tx=>executeCrmRegistration(tx,op,profile));}
+export async function runCrmRegistration(database:TenantDatabase,op:CrmOperation,profile:CrmRegistrationConfig){if(!mayRunRegistration(op,profile.actorId))return invalid();const extra=op.action==='batch'?parseCustomerBatch(op.input).tables:[];return database.transaction('odim','crm.registration.write',[...new Set([...baseTables,...extra])],tx=>executeCrmRegistration(tx,op,profile));}

@@ -1,6 +1,5 @@
 import {
   InternalServerError,
-  UnauthenticatedError,
   UnauthorizedError,
 } from "@rgranatodutra/http-errors";
 import { randomUUID } from "crypto";
@@ -29,18 +28,13 @@ class AuthService {
     });
   }
 
-  private static async validateToken(
-    token: string,
-    onValid: () => void,
-    onError: (err: any) => void
-  ) {
-    jwt.verify(token, this.secret, (err, _) => {
-      if (err) {
-        onError(err);
-      } else {
-        onValid();
-      }
-    });
+  public static hasValidCatalogAdminToken(authorization: string | undefined): boolean {
+    const match = typeof authorization === "string" ? /^Bearer ([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)$/i.exec(authorization) : null;
+    if (!match?.[1]) return false;
+    try {
+      const payload = jwt.verify(match[1], this.secret, { algorithms: ["HS256"] });
+      return typeof payload === "object" && payload["admin"] === true;
+    } catch { return false; }
   }
 
   public static async validateTokenMiddleware(
@@ -48,20 +42,11 @@ class AuthService {
     res: Response,
     next: NextFunction
   ) {
-    const token = req.headers["authorization"]?.split(" ")[1] || "";
-
-    if (!token) {
-      throw new UnauthenticatedError("Faça o login para acessar este recurso.");
+    if (!AuthService.hasValidCatalogAdminToken(req.headers.authorization)) {
+      res.status(401).json({ message: "Faça o login administrativo para acessar este recurso." });
+      return;
     }
-
-    AuthService.validateToken(
-      String(token),
-      () => next(),
-      (error) =>
-        res
-          .status(401)
-          .json({ message: "Sessão expirada, faça o login novamente.", error })
-    );
+    next();
   }
 
   public static async login({
