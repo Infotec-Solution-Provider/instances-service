@@ -1,0 +1,70 @@
+{
+  "component": "server",
+  "source": "6c13f1734ee6f2047df46106a31941c91dcd60b6",
+  "artifactSha256": "1ce7f258c13d0a95b83f84b99f0b170f329749ca51308bde7e11cfe82da0939a",
+  "modules": {
+    "admin/admin-protocol.js": "35f572ae8ee6f2fc5b58cb1ea5c27d3d7b977d15f1548da1dbf145bee0fa5822",
+    "admin/crm-parameter-settings.metadata.js": "8d171276d2e27059df624e124967aa56f901bac471923261746339f28449c430",
+    "admin/crm-settings.js": "3abe58ad8196068f08f532638c084b0786af87cbdc880837ea990e3b10ae0d3c",
+    "admin/instance-settings.js": "bc8fad828b64179eaaf39e62110b91e902337c25ca38213c6c9af411b6f124da",
+    "admin/parser-error.js": "2f1dc1ad336f0cfdf98a629db6fd1d19511a57b6e4192606438d182728ad8edc",
+    "admin/router.js": "df4d5ed9858fb84d5dc05a80334e13e4b7128abaeacfccd8fd385fe8990e859c",
+    "admin/saved-configuration.js": "c9c6248bf4ccf58d28145f48d59e870b82e98ab61eee18e161d839f420675c5d",
+    "admin/settings-utils.js": "a45b5356bff3afa68f40749e1caa35db93a3ce2156543547e944ccbf868b9b13",
+    "controllers/auth.controller.js": "93e2eca2eea043421a595849c23d0ca273f541379e3da9a15dc51d8fb596795c",
+    "controllers/geo.controller.js": "8d4b5df4c950a1a5e39d17e9ea2760b024b20a2cd14edb7ae002540220cd5311",
+    "controllers/instances.controller.js": "1f418f6c1d42ac5431f7da3747ccaa91db7566310881959b2918a37761a467e2",
+    "controllers/parameters.controller.js": "461aee6c1f37536bfb9d5ee4ed5af325e85ee3188bf7850d93eca32fb9ac93a1",
+    "controllers/pools.controller.js": "defdb73b0f3d6dbe8a40ac567f8e01ef4635fe4abcd5cadbd47401c5aa2f1d47",
+    "controllers/servers.controller.js": "a33dc7c003cebda7faf1f5020d9d34fc5c4ff13618eeb48ae36d1cf4d8895fbf",
+    "crm-registration/config.js": "4713bb73eeed667ee0e52720cc38e789ae74e9076853bed9305668d5b671bcb3",
+    "crm-registration/contract.js": "f25b6cc70e2bef10eb1b2de1c21ad599b96fbe791ea592edf3eb738df707767d",
+    "crm-registration/engine.js": "4532b9ecc5b7e5288ee252d584ba99cd4000764ebe1892fe78d9838d82dfb5da",
+    "crm-registration/router.js": "ffa8b414b4885312bc38b3fc5ab5ccd1f672033a97979cca9c61f3c6942b4fb0",
+    "dtos/create-instance.dto.js": "c6f0c2c0c451f546d074274310c0f8f257f3fbfe4188e075cf4fb2e1479c4359",
+    "dtos/create-parameter.dto.js": "bb60c60bdc22737043c6df537bd7f62c1fa99574c47baf8fb204a00244c2449d",
+    "dtos/create-server.dto.js": "f343cd06d873351e7769ed5e21f16a194097c40e59d7c73d1d56fdcadfd45689",
+    "dtos/query.dto.js": "47ec517ca680e11242659f5035c807aae1908acbb16f6fcba1cfafc7d5d89553",
+    "entities/client-pool.entity.js": "1e0ecdb90b6a29c1d5904527f1aea7a287c663d71799990df3a7cc4ed031be18",
+    "main.js": "e097350f9a1ccea600c2eacb7acc33efc3a4d834c748c7f6b96292043a1c5e0c",
+    "services/auth.service.js": "203674617a583b331171cbb4947cd079097811b89aa6b31fec185a0c412aa12c",
+    "services/customer-phone-sync.js": "872549657277afb9f29066b384859b5882eb9751c94a8b7098f531606bd3b818",
+    "services/geo-cache.service.js": "775e694a53d454a33354f94f83447a318c604fb7b04f192d4673031a120f9ef8",
+    "services/instances.service.js": "bee5875273cf1a16cd226fedf2271eecd589c085c47a15687657ccc15e9d0918",
+    "services/parameters.service.js": "fbfe504682c08468ac700de006d982e9c41f63358d83b521bbe4ad1dd123a77b",
+    "services/pools.service.js": "5076a4e646882b9678963247a9c51948f29e709bbef9e4cbbbc59f7f054dc907",
+    "services/prisma.service.js": "38200de3cabe8388378be991772011d05c8ee63b647746753313a027306d22ef",
+    "services/servers.service.js": "5499c6e7714aa3ebb50fcad3e2d75aec1e1681f6a8a843539bf70a23d5267690",
+    "services/tenant-database.service.js": "a1218e79c84cc83286570c2ab28f5154de8e9827e761a6ebac2785890b4939e5",
+    "services/zerotier-recovery.service.js": "2545d0e91d1d1d34cb80f110e1c451d641be7266e9ef17b139715d0ad8b520d3",
+    "tenant-database/admission.js": "1e4d625fb9937baca93a327846ec62c263e07f0d35f13349fc4607f797056e9a",
+    "tenant-database/config.js": "f8a14ec3a8078888170c87cfa7a8cf25bbaec202f896929996121f1bb46634ac",
+    "tenant-database/deadline.js": "de66daa10a0cf0941fd31100f61cae3bdd8492ef5f7915647a165e347f5cbfca",
+    "tenant-database/error.js": "a649350d41fea1bd6bb4c76f782a81fd8bf6bab2ac181d754b7465f9821cc5e3",
+    "tenant-database/mysql-pool.js": "83b83aa64647d7b577e163f19ed2a670119e1b5c9d4239104d9312f2d68bad01",
+    "tenant-database/pool-registry.js": "d82b6271369ffb07687e2e393c44bd082935f66fae6f2f0413b9876ecae5047f",
+    "tenant-database/tenant-database.js": "04339ffe3164ff77c975e8b29ccdf8a20b0716de74f8749486e2182ec6f0bd37",
+    "tenant-database/transaction.js": "94b56162fba766c71f8cdd6147b88ce21680033237900e5b054ce23f7a5345a9",
+    "utils/internal-transport.js": "6b2f2334f1652ee3245e8da50103fb8e3ddd2df9a8753aa958602a66d8e38da1",
+    "utils/public-catalog-dto.js": "fcb7162b735b26c1ff2962fb329e3f35a057baba2d32ac65aab7d3a4f401e0e1"
+  },
+  "digestFormat": "sorted path + space + LF-normalized SHA-256 + newline",
+  "checks": [
+    {
+      "command": "node node_modules/typescript/bin/tsc",
+      "passed": true
+    },
+    {
+      "command": "compare clean build to every statically referenced production module",
+      "passed": true
+    },
+    {
+      "command": "node --test tests/admin*.test.cjs tests/pools-recovery.test.cjs tests/tenant-database.test.cjs tests/zerotier-recovery.test.cjs",
+      "passed": true
+    },
+    {
+      "command": "linux container node --test tests/zerotier-sudo-input.test.cjs (6 passed)",
+      "passed": true
+    }
+  ]
+}

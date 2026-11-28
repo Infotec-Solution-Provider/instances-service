@@ -1,0 +1,14 @@
+{
+  "service": "instances-service",
+  "schema": 1,
+  "status": "verified",
+  "primary": "server",
+  "components": [
+    {
+      "name": "server",
+      "source": "6c13f1734ee6f2047df46106a31941c91dcd60b6",
+      "receipt": ".release/server.json",
+      "receiptSha256": "298bb4c1ae29bd01f15f4d9222b190cfa079291a35ac5cc46c9e3a314364eaec"
+    }
+  ]
+}
