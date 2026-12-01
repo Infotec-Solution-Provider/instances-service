@@ -42,6 +42,9 @@ async function fixture(t, options = {}) {
 			return callback({
 				async execute(sql, params) {
 					queries.push({ sql, params });
+					if (sql.includes("TABLE_NAME='telephony_calls'")) return options.recordingCallId ? [{ ENGINE: "InnoDB" }] : [];
+					if (sql.startsWith("SELECT id FROM telephony_calls WHERE"))
+						return params[0] === options.recordingCallId && params[1] === 7 ? [{ id: params[0] }] : [];
 					if(sql === "SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='telephony_finish_policy'") return options.finishPolicy ? [{ENGINE:"InnoDB"}] : [];
 					if(sql === "SELECT enabled FROM telephony_finish_policy WHERE id=1 FOR UPDATE") return [{enabled:options.finishPolicy?1:0}];
 					if(sql === "SELECT CODIGO,LOGIN,NOME,ATIVO,NIVEL FROM operadores WHERE CODIGO=? FOR UPDATE") return [{CODIGO:params[0],LOGIN:"operator",NOME:"Operator",ATIVO:"SIM",NIVEL:"ATIVO"}];
@@ -611,6 +614,24 @@ test("finalization locks one schedule and atomically requires schedule, history 
 		"SELECT CODIGO FROM campanhas_clientes WHERE CODIGO=? FOR UPDATE",
 	);
 	assert.deepEqual(f.queries[2].params, [41]);
+});
+test("compatibility finalization links only the actor's exact attempt to the acknowledged history insert", async (t) => {
+	const id = randomUUID();
+	const f = await fixture(t, { recordingCallId: id });
+	const body = { ...finishBatch(), recordingCall: { id, actorId: 7 } };
+	assert.equal((await f.send(body)).status, 200);
+	const attemptLock = f.queries.findIndex(({ sql }) => sql.startsWith("SELECT id FROM telephony_calls"));
+	const scheduleLock = f.queries.findIndex(({ sql }) => sql.includes("FROM campanhas_clientes WHERE CODIGO=? FOR UPDATE"));
+	const historyInsert = f.queries.findIndex(({ sql }) => sql.startsWith("INSERT INTO historico_cli"));
+	const link = f.queries.findIndex(({ sql }) => sql.startsWith("UPDATE telephony_calls c INNER JOIN historico_cli"));
+	assert.ok(attemptLock >= 0 && attemptLock < scheduleLock && scheduleLock < historyInsert && historyInsert < link);
+	assert.deepEqual(f.queries[link].params.slice(1), [id, 7, 41]);
+	assert.ok(f.queries[link].params[0] > 0);
+
+	const otherActor = await fixture(t, { recordingCallId: id });
+	assert.equal((await otherActor.send({ ...body, recordingCall: { id, actorId: 8 } })).status, 200);
+	assert.equal(otherActor.queries.some(({ sql }) => sql.startsWith("UPDATE telephony_calls c")), false);
+	assert.equal((await otherActor.send({ ...body, recordingCall: { id, actorId: 0 } })).status, 400);
 });
 test("finalization rejects missing locks, missing required tables, mutated operations and unsigned context", async (t) => {
 	const f = await fixture(t, { missingSchedule: true });

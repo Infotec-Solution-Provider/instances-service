@@ -15,6 +15,7 @@ import {
 import { parseRepair, repairOperation, repairTables, runCampaignRepair } from "../crm-campaign-repair/service";
 import { parseRuntimeCommand } from "../telephony-runtime/contract";
 import { runRuntime, afterTelephonyFinish } from "../telephony-runtime/runtime";
+import { isLegacyRecordingCall, lockLegacyRecordingCall, linkLegacyRecordingHistory, type LegacyRecordingCall } from "../telephony-runtime/legacy-recording-link";
 import { parsePauseEligibility, operatorPauseEligibility } from "../telephony-runtime/operator-pause";
 import { parseFinishV2, FinishV2Error } from "../telephony-finish-v2/contract";
 import { finishTelephonyV2, finishV2Tables } from "../telephony-finish-v2/finish";
@@ -92,6 +93,7 @@ interface Batch {
 	operation: string;
 	campaignId?: number;
 	scheduleId?: number;
+	recordingCall?: LegacyRecordingCall;
 	customerId?: number;
 	customerAudit?: CustomerAuditRequest;
 	syncPhones?: boolean;
@@ -320,6 +322,8 @@ function parseBatch(value: unknown): Batch {
 	const generation = batch["operation"] === "crm.campaign.generate";
 	const finish = batch["operation"] === "telephony.schedule.finish";
 	const survey = finish && batch["surveyQuestions"] !== undefined;
+	const recordingCall = batch["recordingCall"];
+	if (recordingCall !== undefined && (!finish || !isLegacyRecordingCall(recordingCall))) return invalid();
 	if (
 		survey &&
 		(!Array.isArray(batch["surveyQuestions"]) ||
@@ -370,7 +374,7 @@ function parseBatch(value: unknown): Batch {
 					"tables",
 					"statements",
 					...(generation ? ["campaignId"] : []),
-					...(finish ? ["scheduleId", "surveyQuestions"] : []),
+					...(finish ? ["scheduleId", "surveyQuestions", "recordingCall"] : []),
 				].includes(key),
 		) ||
 		(generation &&
@@ -521,6 +525,7 @@ function parseBatch(value: unknown): Batch {
 				: "telephony.schedule.edit",
 		...(generation ? { campaignId: Number(batch["campaignId"]) } : {}),
 		...(finish ? { scheduleId: Number(batch["scheduleId"]) } : {}),
+		...(recordingCall ? { recordingCall } : {}),
 		...(survey
 			? {
 					surveyQuestions: batch["surveyQuestions"] as {
@@ -754,6 +759,9 @@ export function createTenantTransactionsRouter(
 								"TENANT_TRANSACTION_AFFECTED_ROWS",
 							);
 					}
+					// Runtime events also lock the call before updating the schedule.
+					const recordingCall = batch.recordingCall && await lockLegacyRecordingCall(tx, batch.recordingCall, batch.scheduleId!)
+						? batch.recordingCall : undefined;
 					if (batch.operation === "telephony.schedule.finish") {
 						const locked = await tx.execute<unknown[]>(
 							"SELECT CODIGO FROM campanhas_clientes WHERE CODIGO=? FOR UPDATE",
@@ -941,7 +949,7 @@ export function createTenantTransactionsRouter(
 							throw new TenantDatabaseError(
 								"TENANT_TRANSACTION_AFFECTED_ROWS",
 							);
-						if (batch.surveyQuestions && statementIndex === 1) {
+						if ((batch.surveyQuestions || recordingCall) && statementIndex === 1) {
 							if (
 								!Number.isSafeInteger(result.insertId) ||
 								Number(result.insertId) < 1 ||
@@ -962,6 +970,7 @@ export function createTenantTransactionsRouter(
 								: {}),
 						});
 					}
+					if (recordingCall && historyId) await linkLegacyRecordingHistory(tx, recordingCall, batch.scheduleId!, historyId);
 					if (
 						batch.operation === "crm.customer.write" &&
 						batch.syncPhones
