@@ -32,6 +32,28 @@ test("signed delegation is restricted to CRM sources and explicit actions", asyn
   assert.equal((await request({ ...original, tenant: "second" }, "users", original)).status, 403);
   assert.equal((await request({ action: "listSources", environment: "production" }, "instances")).status, 403);
 });
+test("tenant health commands require a tenant and the owning database source", async () => {
+  const command = { action: "getTenantHealth", environment: "homolog", tenant: "other", source: "database" };
+  assert.equal((await request({ ...command, source: "storage" }, "instances")).status, 400);
+  assert.equal((await request({ ...command, tenant: undefined }, "instances")).status, 400);
+  assert.equal((await request({ ...command, target: { scope: "INSTANCE" } }, "instances")).status, 400);
+  assert.equal((await request(command, "files")).status, 403);
+});
+test("tenant database health uses the exact active tenant and only returns safe status", async () => {
+  const { checkTenantDatabase } = require("../dist/admin/tenant-health");
+  const server = { host: "private-host", port: 3306, username: "private-user", password: "private-password", database: "private-schema" };
+  const load = async name => ({ name, server });
+  const success = await checkTenantDatabase("one", load, async target => assert.equal(target, server));
+  const failure = await checkTenantDatabase("one", load, async () => { throw new Error(server.password); });
+  assert.equal(success.database.status, "ok");
+  assert.ok(Number.isFinite(Date.parse(success.database.checkedAt)));
+  assert.equal(failure.database.reason, "database_unreachable");
+  assert.doesNotMatch(JSON.stringify(failure), /private-/);
+  const mismatch = await checkTenantDatabase("ONE", async () => ({ name: "one", server }), () => assert.fail("probed another tenant"));
+  assert.equal(mismatch.database.status, "not_configured");
+  const unavailable = await checkTenantDatabase("one", async () => { throw new Error(server.password); });
+  assert.equal(unavailable.database.reason, "database_catalog_unavailable");
+});
 test("malformed credential bodies are rejected before reaching the general error logger", async () => {
   let logged = false;
   const app = express(); app.use(express.json({ limit: "1kb" })); app.use(createAdminRouter()); app.use(adminParserError);
