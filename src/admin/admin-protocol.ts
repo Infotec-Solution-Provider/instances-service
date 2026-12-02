@@ -6,7 +6,7 @@ export type Json = null | boolean | number | string | Json[] | { [key: string]: 
 export interface AdminActor { instance: "infotec"; userId: number; role: "ADMIN"; name: string }
 export interface AdminTarget { scope?: "INSTANCE" | "SECTOR" | "USER"; sectorId?: number; userId?: number; resourceId?: string | number }
 export interface AdminChange { key: string; action: "set" | "reset" | "remove"; value?: Json }
-export type AdminAction = "listTenants" | "listSources" | "getSettings" | "getTargets" | "saveSettings" | "applySettings" | "getReceipt" | "getLogs" | "authorizeActor";
+export type AdminAction = "listTenants" | "listSources" | "getSettings" | "getTargets" | "saveSettings" | "applySettings" | "getReceipt" | "getLogs" | "authorizeActor" | "getTenantHealth";
 export interface AdminCommand {
   action: AdminAction; environment: AdminEnvironment; tenant?: string; source?: string; target?: AdminTarget;
   operationId?: string; revision?: string; changes?: AdminChange[]; search?: string;
@@ -89,10 +89,11 @@ export function verifyAdminCommand(header: unknown, command: AdminCommand, optio
   return context;
 }
 export function validateCommand(command: AdminCommand): void {
-  const actions: AdminAction[] = ["listTenants", "listSources", "getSettings", "getTargets", "saveSettings", "applySettings", "getReceipt", "getLogs", "authorizeActor"];
+  const actions: AdminAction[] = ["listTenants", "listSources", "getSettings", "getTargets", "saveSettings", "applySettings", "getReceipt", "getLogs", "authorizeActor", "getTenantHealth"];
   if (!command || !actions.includes(command.action) || !["production", "homolog"].includes(command.environment)) throw new AdminProtocolError(400, "Comando administrativo inválido.");
   if (command.tenant !== undefined && (typeof command.tenant !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}$/.test(command.tenant))) throw new AdminProtocolError(400, "Tenant inválido.");
   if (command.source !== undefined && (typeof command.source !== "string" || !/^[a-z][a-z0-9-]{0,63}$/.test(command.source))) throw new AdminProtocolError(400, "Fonte inválida.");
+  if (command.action === "getTenantHealth" && (!command.tenant || !["database", "storage", "channels"].includes(command.source ?? "") || Object.keys(command).some(key => !["action", "environment", "tenant", "source"].includes(key)))) throw new AdminProtocolError(400, "Consulta de saúde inválida.");
   if (command.target !== undefined) {
     if (!command.target || typeof command.target !== "object" || Array.isArray(command.target) || Object.keys(command.target).some(key=>!["scope","sectorId","userId","resourceId"].includes(key))) throw new AdminProtocolError(400,"Alvo inválido.");
     if (command.target.scope !== undefined && !["INSTANCE","SECTOR","USER"].includes(command.target.scope)) throw new AdminProtocolError(400,"Escopo inválido.");

@@ -6,6 +6,7 @@ import { invalidateTenantDatabase } from "../services/tenant-database.service";
 import { AdminCommand, AdminMutationResult, AdminProtocolError, AdminSetting, AdminSnapshot, canonical, requireRevision } from "./admin-protocol";
 import { completeReceipt, containsSecret, diff, json, Query, readReceipt, requireTransactional, snapshot, tenant, validateChanges, writeReceipt } from "./settings-utils";
 import { openConfiguration, sealConfiguration } from "./saved-configuration";
+import { checkTenantDatabase } from "./tenant-health";
 
 type Db = Pick<Prisma.TransactionClient, "$queryRawUnsafe" | "$executeRawUnsafe">;
 export const prismaQuery = (db: Db): Query => async <T>(sql: string, params: unknown[] = []) =>
@@ -59,6 +60,10 @@ async function testDatabase(after: Record<string, unknown>): Promise<void> {
 export async function instanceSettings(command: AdminCommand): Promise<unknown> {
   const query = prismaQuery(prisma);
   if (command.action === "listTenants") return { tenants: await query<{ id: string; name: string }[]>("SELECT name AS id,name FROM clients ORDER BY name") };
+  if (command.action === "getTenantHealth") {
+    if (command.source !== "database") throw new AdminProtocolError(400, "Fonte de saúde inválida para o catálogo de tenants.");
+    return checkTenantDatabase(tenant(command));
+  }
   if (!["tenant", "database"].includes(command.source ?? "")) throw new AdminProtocolError(400, "Fonte não suportada pelo catálogo de tenants.");
   if (command.action === "getReceipt") return await readReceipt(query, command) ?? { found: false };
   if (command.action === "getSettings") return view(command, await state(command, query));
