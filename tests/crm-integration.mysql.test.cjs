@@ -264,6 +264,43 @@ test(
 			}
 			return b;
 		}
+		function proposalChange(
+			proposalId,
+			{ scope, operationId = randomUUID() } = {},
+		) {
+			return {
+				operation: "crm.proposal.change",
+				scheduleId: 41,
+				...(scope && { proposalScope: scope }),
+				tables: proposal.proposalTables,
+				statements: [
+					{
+						sql: proposal.changeValueSql,
+						params: ["75", proposalId, 41, "50", "ATIVA", 7, 0],
+						expectAffectedRows: 1,
+					},
+					{
+						sql: proposal.eventSql,
+						params: [
+							operationId,
+							"b".repeat(64),
+							proposalId,
+							41,
+							7,
+							"UPDATE",
+							"50",
+							"75",
+							"ATIVA",
+							"ATIVA",
+							"Revisao",
+							scope?.customerId ?? 1,
+							scope ? scope.campaignId : 3,
+						],
+						expectAffectedRows: 1,
+					},
+				],
+			};
+		}
 		async function resetFinish() {
 			for (const table of [
 				"crm_proposal_events",
@@ -437,6 +474,196 @@ test(
 					await sql(
 						"alpha",
 						"ALTER TABLE $SCHEMA.crm_import_receipts DROP CHECK fixture_reject_receipt",
+					);
+				},
+			);
+			await t.test(
+				"proposal scope follows a concurrent campaign repair even when the schedule id stays the same",
+				async () => {
+					await resetFinish();
+					const result = await sql(
+						"alpha",
+						"INSERT INTO $SCHEMA.propostas(LIGACAO,VALOR) VALUES(41,50)",
+					);
+					const oldScope = { customerId: 1, campaignId: 3 };
+					const operationId = randomUUID();
+					const previous = proposalChange(result.insertId, {
+						scope: oldScope,
+						operationId,
+					});
+					const invalid = structuredClone(previous);
+					invalid.statements[1].params[12] = 4;
+					const badRequest = {
+						status: 400,
+						body: {
+							code: "TENANT_TRANSACTION_INVALID_REQUEST",
+							outcome: "NOT_COMMITTED",
+						},
+					};
+					assert.deepEqual(await send(invalid), badRequest);
+					for (const proposalScope of [
+						null,
+						{ customerId: 1 },
+						{ ...oldScope, extra: 4 },
+						{ ...oldScope, campaignId: "3" },
+						{
+							...oldScope,
+							customerId: Number.MAX_SAFE_INTEGER + 1,
+						},
+					])
+						assert.deepEqual(
+							await send({ ...previous, proposalScope }),
+							badRequest,
+						);
+					const plan = await sql(
+						"alpha",
+						"EXPLAIN SELECT CLIENTE,CAMPANHA FROM $SCHEMA.campanhas_clientes WHERE CODIGO=41 FOR UPDATE",
+					);
+					assert.equal(plan[0].key, "PRIMARY");
+					let pending;
+					await admin.beginTransaction();
+					try {
+						// Same UPDATE shape as campaign repair, with the primary key preserved.
+						await sql(
+							"alpha",
+							"UPDATE $SCHEMA.campanhas_clientes SET CAMPANHA=4 WHERE CODIGO=41 AND CLIENTE=1 AND CAMPANHA=3 AND CONCLUIDO='NAO'",
+						);
+						pending = send(previous);
+						let waiting = false;
+						for (
+							let attempt = 0;
+							attempt < 40 && !waiting;
+							attempt++
+						) {
+							const [rows] = await admin.query(
+								"SELECT 1 FROM performance_schema.data_lock_waits w JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID WHERE l.OBJECT_SCHEMA=? AND l.OBJECT_NAME='campanhas_clientes' AND l.INDEX_NAME='PRIMARY'",
+								[names.alpha],
+							);
+							waiting = rows.length > 0;
+							if (!waiting)
+								await new Promise((resolve) =>
+									setTimeout(resolve, 25),
+								);
+						}
+						assert.ok(
+							waiting,
+							"proposal transaction should wait on the schedule's primary key",
+						);
+						await admin.commit();
+					} finally {
+						await admin.rollback();
+					}
+					const conflict = {
+						status: 409,
+						body: {
+							code: "TENANT_PROPOSAL_SCOPE_CHANGED",
+							outcome: "NOT_COMMITTED",
+						},
+					};
+					assert.deepEqual(await pending, conflict);
+					assert.equal(
+						await count("alpha", "crm_proposal_events"),
+						0,
+					);
+					const before = await sql(
+						"alpha",
+						"SELECT VALOR FROM $SCHEMA.propostas WHERE CODIGO=?",
+						[result.insertId],
+					);
+					assert.equal(before[0].VALOR, 50);
+					// Exercise BIGINT returned as a decimal string by the actual tenant pool and a nullable campaign.
+					await sql(
+						"alpha",
+						"ALTER TABLE $SCHEMA.campanhas_clientes MODIFY CLIENTE BIGINT, MODIFY CAMPANHA BIGINT",
+					);
+					try {
+						await sql(
+							"alpha",
+							"UPDATE $SCHEMA.campanhas_clientes SET CAMPANHA=NULL WHERE CODIGO=41",
+						);
+						const corrected = proposalChange(result.insertId, {
+							scope: { customerId: 1, campaignId: null },
+							operationId,
+						});
+						assert.deepEqual(
+							await send(
+								proposalChange(result.insertId, {
+									scope: { customerId: 2, campaignId: null },
+									operationId,
+								}),
+							),
+							conflict,
+						);
+						await admin.beginTransaction();
+						try {
+							await sql(
+								"alpha",
+								"SELECT CODIGO FROM $SCHEMA.campanhas_clientes WHERE CODIGO=41 FOR UPDATE",
+							);
+							assert.deepEqual(await send(corrected), {
+								status: 503,
+								body: {
+									code: "TENANT_TRANSACTION_QUERY_FAILED",
+									outcome: "NOT_COMMITTED",
+								},
+							});
+						} finally {
+							await admin.rollback();
+						}
+						assert.equal(
+							await count("alpha", "crm_proposal_events"),
+							0,
+						);
+						const retries = await Promise.all([
+							send(corrected),
+							send(corrected),
+						]);
+						assert.deepEqual(
+							retries.map(({ status }) => status).sort(),
+							[200, 409],
+							JSON.stringify(retries),
+						);
+						await sql(
+							"alpha",
+							"UPDATE $SCHEMA.campanhas_clientes SET CAMPANHA=5 WHERE CODIGO=41",
+						);
+						assert.deepEqual(await send(corrected), {
+							status: 409,
+							body: {
+								code: "TENANT_TRANSACTION_AFFECTED_ROWS",
+								outcome: "NOT_COMMITTED",
+							},
+						});
+						const events = await sql(
+							"alpha",
+							"SELECT operation_id,customer_id,campaign_id FROM $SCHEMA.crm_proposal_events",
+						);
+						assert.deepEqual(events, [
+							{
+								operation_id: operationId,
+								customer_id: 1,
+								campaign_id: null,
+							},
+						]);
+						const after = await sql(
+							"alpha",
+							"SELECT VALOR FROM $SCHEMA.propostas WHERE CODIGO=?",
+							[result.insertId],
+						);
+						assert.equal(after[0].VALOR, 75);
+					} finally {
+						await sql(
+							"alpha",
+							"ALTER TABLE $SCHEMA.campanhas_clientes MODIFY CLIENTE INT, MODIFY CAMPANHA INT",
+						);
+					}
+					const legacy = await sql(
+						"alpha",
+						"INSERT INTO $SCHEMA.propostas(LIGACAO,VALOR) VALUES(41,50)",
+					);
+					assert.equal(
+						(await send(proposalChange(legacy.insertId))).status,
+						200,
 					);
 				},
 			);

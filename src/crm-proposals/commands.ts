@@ -1,4 +1,5 @@
 import { TenantDatabaseError } from "../tenant-database/error";
+import type { TenantTransaction } from "../tenant-database/transaction";
 import {
 	cancelSql,
 	changeValueSql,
@@ -13,13 +14,76 @@ import {
 const invalid = (): never => {
 	throw new TenantDatabaseError("TENANT_TRANSACTION_INVALID_REQUEST");
 };
+
+export interface ProposalScope {
+	customerId: number;
+	campaignId: number | null;
+}
+
+function isPositiveId(value: unknown): value is number {
+	return (
+		typeof value === "number" && Number.isSafeInteger(value) && value > 0
+	);
+}
+
+function parseProposalScope(value: unknown): ProposalScope {
+	if (!value || typeof value !== "object" || Array.isArray(value))
+		return invalid();
+	const scope = value as Record<string, unknown>;
+	const { customerId, campaignId } = scope;
+	if (
+		Object.keys(scope).length !== 2 ||
+		!isPositiveId(customerId) ||
+		(campaignId !== null && !isPositiveId(campaignId))
+	)
+		return invalid();
+	return { customerId, campaignId };
+}
+
+function matchesId(value: unknown, expected: number | null): boolean {
+	if (expected === null || typeof value === "number")
+		return value === expected;
+	if (typeof value === "bigint") return value === BigInt(expected);
+	return (
+		typeof value === "string" &&
+		/^\d+$/.test(value) &&
+		BigInt(value) === BigInt(expected)
+	);
+}
+
+export async function lockProposalScope(
+	tx: TenantTransaction,
+	scheduleId: number,
+	actorId: number,
+	scope: ProposalScope,
+): Promise<boolean> {
+	// Repair and advanced finish lock the operator first. The proposal CAS also reads it.
+	await tx.execute(
+		"SELECT CODIGO FROM operadores WHERE CODIGO=? LOCK IN SHARE MODE",
+		[actorId],
+	);
+	const rows = await tx.execute<{ CLIENTE: unknown; CAMPANHA: unknown }[]>(
+		"SELECT CLIENTE,CAMPANHA FROM campanhas_clientes WHERE CODIGO=? FOR UPDATE",
+		[scheduleId],
+	);
+	return (
+		rows.length === 1 &&
+		matchesId(rows[0]!.CLIENTE, scope.customerId) &&
+		matchesId(rows[0]!.CAMPANHA, scope.campaignId)
+	);
+}
+
 export function proposalBatch(batch: Record<string, unknown>) {
 	if (
 		Object.keys(batch).some(
 			(k) =>
-				!["operation", "scheduleId", "tables", "statements"].includes(
-					k,
-				),
+				![
+					"operation",
+					"scheduleId",
+					"tables",
+					"statements",
+					"proposalScope",
+				].includes(k),
 		) ||
 		!Number.isInteger(batch["scheduleId"]) ||
 		Number(batch["scheduleId"]) < 1 ||
@@ -42,6 +106,9 @@ export function proposalBatch(batch: Record<string, unknown>) {
 	const event = statements[1]!;
 	const mutation = statements[0]!;
 	const offset = mutation.sql === changeValueSql ? 1 : 0;
+	const proposalScope = Object.hasOwn(batch, "proposalScope")
+		? parseProposalScope(batch["proposalScope"])
+		: undefined;
 	if (
 		event.params[2] !== mutation.params[offset] ||
 		event.params[3] !== batch["scheduleId"] ||
@@ -49,6 +116,10 @@ export function proposalBatch(batch: Record<string, unknown>) {
 		event.params[4] !== mutation.params[offset + 4] ||
 		event.params[6] !== mutation.params[offset + 2] ||
 		event.params[8] !== mutation.params[offset + 3] ||
+		(proposalScope &&
+			(!isPositiveId(event.params[4]) ||
+				event.params[11] !== proposalScope.customerId ||
+				event.params[12] !== proposalScope.campaignId)) ||
 		event.params[5] !==
 			(offset
 				? "UPDATE"
@@ -60,6 +131,7 @@ export function proposalBatch(batch: Record<string, unknown>) {
 	return {
 		operation: "crm.proposal.change",
 		scheduleId: Number(batch["scheduleId"]),
+		...(proposalScope && { proposalScope }),
 		tables: proposalTables,
 		statements,
 	};

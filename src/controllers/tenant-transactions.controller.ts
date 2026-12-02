@@ -40,6 +40,8 @@ import {
 import {
 	proposalBatch,
 	finishProposalStatements,
+	lockProposalScope,
+	type ProposalScope,
 } from "../crm-proposals/commands";
 import { proposalTables, eventSql, deleteSql } from "../crm-proposals/sql";
 import {
@@ -93,6 +95,7 @@ interface Batch {
 	operation: string;
 	campaignId?: number;
 	scheduleId?: number;
+	proposalScope?: ProposalScope;
 	recordingCall?: LegacyRecordingCall;
 	customerId?: number;
 	customerAudit?: CustomerAuditRequest;
@@ -858,15 +861,22 @@ export function createTenantTransactionsRouter(
 								);
 						}
 						if (batch.operation === "crm.proposal.change") {
-							const operationId = batch.statements[1]!.params[0];
+							const event = batch.statements[1]!;
+							// Telephony finish also locks the schedule before proposals. Take
+							// the schedule before the receipt gap lock for scoped operations.
+							const scopeMatches = !batch.proposalScope || await lockProposalScope(
+								tx, batch.scheduleId!, Number(event.params[4]), batch.proposalScope,
+							);
 							const used = await tx.execute<unknown[]>(
 								"SELECT operation_id FROM crm_proposal_events WHERE operation_id=? FOR UPDATE",
-								[operationId],
+								[event.params[0]],
 							);
 							if (used.length)
 								throw new TenantDatabaseError(
 									"TENANT_TRANSACTION_AFFECTED_ROWS",
 								);
+							if (!scopeMatches)
+								throw new TenantDatabaseError("TENANT_PROPOSAL_SCOPE_CHANGED");
 						}
 						const ids = batch.statements
 							.filter((s) => s.sql === eventSql)
@@ -1027,6 +1037,7 @@ export function createTenantTransactionsRouter(
 							? 404
 						: [
 									"TENANT_TRANSACTION_AFFECTED_ROWS",
+									"TENANT_PROPOSAL_SCOPE_CHANGED",
 									"TENANT_IMPORT_DUPLICATE",
 									"TENANT_CAMPAIGN_REPAIR_CHANGED",
 									"TENANT_MANUAL_ATTENDANCE_CONFLICT",
