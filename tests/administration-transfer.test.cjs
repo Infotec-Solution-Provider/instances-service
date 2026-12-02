@@ -13,7 +13,7 @@ const { runTenantTransaction } = require("../dist/tenant-database/transaction");
 const { tenantDatabaseConfig } = require("../dist/tenant-database/config");
 const fields = {
 	clientes: ["CODIGO", "RAZAO", "OPERADOR", "COD_CAMPANHA", "SETOR"],
-	operadores: ["CODIGO", "NOME", "ATIVO", "SETOR"],
+	operadores: ["CODIGO", "NOME", "ATIVO", "SETOR", "NIVEL"],
 	campanhas_clientes: [
 		"CODIGO",
 		"CLIENTE",
@@ -71,7 +71,7 @@ function fixture(options = {}) {
 		operadores: [
 			{ CODIGO: 10, NOME: "Origem", ATIVO: "SIM", SETOR: 2 },
 			{ CODIGO: 20, NOME: "Destino", ATIVO: "SIM", SETOR: 2 },
-			{ CODIGO: 99, NOME: "Supervisor", ATIVO: "SIM", SETOR: 2 },
+			{ CODIGO: 99, NOME: "Administrador", ATIVO: "SIM", SETOR: 2, NIVEL: "ADMIN" },
 		],
 		campanhas_clientes: [
 			{
@@ -174,8 +174,7 @@ function fixture(options = {}) {
 					})),
 			);
 		if (
-			sql.startsWith("SELECT CODIGO FROM operadores") ||
-			sql.startsWith("SELECT CODIGO,SETOR FROM operadores")
+			/^SELECT CODIGO(?:,[A-Z]+)* FROM operadores WHERE/.test(sql)
 		)
 			return state.operadores;
 		if (sql.startsWith("SELECT request_hash,transfer_id"))
@@ -312,11 +311,41 @@ test("structured command rejects injected SQL, actor overrides, public destinati
 		{ source: 20 },
 		{ actorId: 0 },
 		{ operationId: "bad" },
+		{ origin: "unknown-origin" },
 	])
 		assert.throws(
 			() => parseTransfer({ ...input, ...patch }),
 			/TENANT_TRANSACTION_INVALID_REQUEST/,
 		);
+});
+test("assistant transfers lock the current administrator and record the immutable receipt details", async () => {
+	const f = fixture();
+	const input = parseTransfer({ ...await f.input(), origin: "supervisor-assistant" });
+	await f.apply(input);
+	const [receipt] = f.state.crm_administration_transfers;
+	assert.equal(receipt.actor_id, 99);
+	assert.deepEqual(JSON.parse(receipt.after_json), {
+		source: 10, destination: 20, customers: ["1"], schedules: ["7"], loyalties: ["5"],
+		origin: "supervisor-assistant", customerCount: 1,
+	});
+	assert.ok(f.queries.some(({ sql, params }) =>
+		sql === "SELECT CODIGO,ATIVO,NIVEL FROM operadores WHERE CODIGO IN (?,?,?) ORDER BY CODIGO FOR UPDATE"
+		&& params.join(",") === "10,20,99",
+	));
+	await f.apply(input);
+	assert.equal(f.state.transferencia_clientes.length, 1);
+	await assert.rejects(f.apply(await f.input()), /TENANT_ADMINISTRATION_OPERATION_CONFLICT/);
+});
+
+test("assistant transfers reject a freshly inactive or demoted administrator in every tenant", async () => {
+	for (const [tenant, revoked] of [["tenant-a", { ATIVO: "NAO" }], ["nunes", { NIVEL: "OPERADOR" }]]) {
+		const f = fixture();
+		const input = parseTransfer({ ...await f.input(tenant), origin: "supervisor-assistant" });
+		Object.assign(f.state.operadores[2], revoked);
+		await assert.rejects(f.apply(input, tenant), /TENANT_ADMINISTRATION_FORBIDDEN/);
+		assert.equal(f.state.transferencia_clientes.length, 0);
+		assert.equal(f.state.crm_administration_transfers.length, 0);
+	}
 });
 test("atomic transfer preserves completed schedules, counters, other operators and unselected customers; keeps import records", async () => {
 	const f = fixture();

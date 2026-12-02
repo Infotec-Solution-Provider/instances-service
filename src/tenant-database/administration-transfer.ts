@@ -11,6 +11,7 @@ import {
 import { TenantDatabaseError } from "./error";
 import type { TenantTransaction } from "./transaction";
 export { transferTables };
+const assistantOrigin = "supervisor-assistant";
 export interface TransferCommand {
 	operation: "crm.administration.transfer";
 	operationId: string;
@@ -19,6 +20,7 @@ export interface TransferCommand {
 	destination: number;
 	customerIds: number[];
 	version: string;
+	origin?: typeof assistantOrigin;
 }
 export function parseTransfer(value: unknown): TransferCommand {
 	const invalid = (): never => {
@@ -43,9 +45,11 @@ export function parseTransfer(value: unknown): TransferCommand {
 					"destination",
 					"customerIds",
 					"version",
+					"origin",
 				].includes(key),
 		) ||
 		body["operation"] !== "crm.administration.transfer" ||
+		(body["origin"] !== undefined && body["origin"] !== assistantOrigin) ||
 		typeof body["operationId"] !== "string" ||
 		!/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(
 			body["operationId"],
@@ -71,6 +75,7 @@ export function parseTransfer(value: unknown): TransferCommand {
 		destination: Number(body["destination"]),
 		customerIds: [...body["customerIds"]].sort((a, b) => a - b),
 		version: String(body["version"]),
+		...(body["origin"] === assistantOrigin && { origin: assistantOrigin }),
 	};
 }
 /** Structured, signed repository command. No SQL, tables or actor from an end-user request. */
@@ -88,12 +93,19 @@ export async function transferCustomers(
 			throw new AdministrationFault("TRIGGERS_UNSUPPORTED");
 		// Serialize on operators in a stable order before locking the receipt and selected customers/ranges.
 		let actorSector: number | null = null;
-		if (tx.tenant === "nunes") {
-			await checkSchema(tx.execute, { operadores: ["CODIGO", "SETOR"] });
+		const restrictSector = tx.tenant === "nunes";
+		const requireActiveAdmin = input.origin === assistantOrigin;
+		if (restrictSector || requireActiveAdmin) {
+			const fields = [
+				"CODIGO",
+				...(restrictSector ? ["SETOR"] : []),
+				...(requireActiveAdmin ? ["ATIVO", "NIVEL"] : []),
+			];
+			await checkSchema(tx.execute, { operadores: fields });
 			const operators = await tx.execute<
-				{ CODIGO: number; SETOR: number | null }[]
+				{ CODIGO: number; SETOR?: number | null; ATIVO?: string; NIVEL?: string }[]
 			>(
-				"SELECT CODIGO,SETOR FROM operadores WHERE CODIGO IN (?,?,?) ORDER BY CODIGO FOR UPDATE",
+				`SELECT ${fields.join(",")} FROM operadores WHERE CODIGO IN (?,?,?) ORDER BY CODIGO FOR UPDATE`,
 				[input.source, input.destination, input.actorId].sort(
 					(a, b) => a - b,
 				),
@@ -103,11 +115,11 @@ export async function transferCustomers(
 			);
 			if (
 				!actor ||
-				!Number.isInteger(Number(actor.SETOR)) ||
-				Number(actor.SETOR) < 1
+				(restrictSector && (!Number.isInteger(Number(actor.SETOR)) || Number(actor.SETOR) < 1)) ||
+				(requireActiveAdmin && (actor.ATIVO !== "SIM" || actor.NIVEL !== "ADMIN"))
 			)
 				throw new AdministrationFault("FORBIDDEN");
-			actorSector = Number(actor.SETOR);
+			if (restrictSector) actorSector = Number(actor.SETOR);
 		} else
 			await tx.execute(
 				"SELECT CODIGO FROM operadores WHERE CODIGO IN (?,?) ORDER BY CODIGO FOR UPDATE",
@@ -218,6 +230,7 @@ export async function transferCustomers(
 					customers: effects.customers.map((r) => r["CODIGO"]),
 					schedules: effects.schedules.map((r) => r["CODIGO"]),
 					loyalties: effects.loyalties.map((r) => r["CODIGO"]),
+					...(requireActiveAdmin && { origin: assistantOrigin, customerCount: input.customerIds.length }),
 				}),
 			],
 			1,
