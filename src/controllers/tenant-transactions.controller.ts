@@ -50,6 +50,12 @@ import {
 	transferTables,
 } from "../tenant-database/administration-transfer";
 
+const noActionDatabases = new Map([
+	["homolog", "homolog-crm"],
+	["suprimaxxi", "homolog-crm-suprimaxxi"],
+	["infotec", "crm-sgr-infotec-prod"],
+]);
+
 const allowedTables = new Set([
 	"campanhas_clientes",
 	"telephony_schedule_edits",
@@ -617,9 +623,10 @@ export function createTenantTransactionsRouter(
 			if (req.body?.operation === noActionOperation) {
 				try {
 					const instance = req.params["instance"]!;
-					const expectedDatabase = instance === "homolog" ? "homolog-crm"
-						: instance === "suprimaxxi" ? "homolog-crm-suprimaxxi" : null;
-					if (!expectedDatabase) return reject(403, "TENANT_NO_ACTION_FORBIDDEN");
+					const expectedDatabase = noActionDatabases.get(instance);
+					if (!expectedDatabase || (instance === "infotec" && process.env["ADMIN_ENVIRONMENT"] !== "homolog")) {
+						return reject(403, "TENANT_NO_ACTION_FORBIDDEN");
+					}
 					const command = parseNoActionCommand(req.body);
 					const operation = command.action === "confirm" ? noActionConfirmOperation : noActionOperation;
 					const data = await database().transaction(

@@ -36,8 +36,9 @@ async function fixture(t, options = {}) {
 	const queries = [],
 		transactions = [];
 	const database = {
-		async transaction(instance, operation, tables, callback) {
+		async transaction(instance, operation, tables, callback, expectedDestination) {
 			transactions.push({ instance, operation, tables });
+			if (options.expectedDestination) assert.deepEqual(expectedDestination, options.expectedDestination);
 			if (options.error) throw options.error;
 			return callback({
 				async execute(sql, params) {
@@ -337,7 +338,6 @@ test("G24 confirmation owns its transaction tables and requires the signed comma
 	};
 	assert.equal((await f.send(command, { path, headers: { "content-type": "application/json" } })).status, 401);
 	assert.equal((await f.send({ ...command, tables: ["clientes"] }, { path })).status, 400);
-	assert.equal((await f.send(command, { path: "/api/instances/infotec/transactions" })).status, 403);
 	assert.equal(f.transactions.length, 0);
 	assert.deepEqual(await f.send(command, { path }), {
 		status: 409,
@@ -349,6 +349,42 @@ test("G24 confirmation owns its transaction tables and requires the signed comma
 		tables: ["operadores", "clientes", "campanhas_clientes", "resultados", "telephony_calls",
 			"telephony_operator_state", "motivo_desativacao_cliente", "crm_no_action_inactivations"],
 	}]);
+});
+
+test("G24 pins Infotec to the shared CRM destination only in homologation", async (t) => {
+	const f = await fixture(t, {
+		expectedDestination: { host: "127.0.0.1", port: 3306, database: "crm-sgr-infotec-prod" },
+		error: new TenantDatabaseError("TENANT_NO_ACTION_TRIGGERS"),
+	});
+	const path = "/api/instances/infotec/transactions";
+	const command = {
+		operation: "crm.administration.no-action",
+		action: "confirm",
+		actorId: 99,
+		sectorId: null,
+		operationId: randomUUID(),
+		customerIds: [15],
+		version: "a".repeat(64),
+		reason: "Cliente sem resultado",
+	};
+	const previousEnvironment = process.env.ADMIN_ENVIRONMENT;
+	try {
+		delete process.env.ADMIN_ENVIRONMENT;
+		assert.equal((await f.send(command, { path })).status, 403);
+		process.env.ADMIN_ENVIRONMENT = "production";
+		assert.equal((await f.send(command, { path })).status, 403);
+		assert.equal(f.transactions.length, 0);
+		process.env.ADMIN_ENVIRONMENT = "homolog";
+		assert.deepEqual(await f.send(command, { path }), {
+			status: 409,
+			body: { code: "TENANT_NO_ACTION_TRIGGERS", outcome: "NOT_COMMITTED" },
+		});
+		assert.equal(f.transactions.length, 1);
+		assert.equal(f.transactions[0].instance, "infotec");
+	} finally {
+		if (previousEnvironment === undefined) delete process.env.ADMIN_ENVIRONMENT;
+		else process.env.ADMIN_ENVIRONMENT = previousEnvironment;
+	}
 });
 
 test("customer write locks policy then customer, keeps history in one signed batch and rejects undeclared history/other resources", async (t) => {
