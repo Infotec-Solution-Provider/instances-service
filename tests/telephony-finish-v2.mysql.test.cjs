@@ -342,25 +342,48 @@ for (const port of ports)
 				},
 			);
 			await t.test(
-				"inactivation creates no successor and tracks reason/block request",
+				"approval mode queues one request while preserving the customer's activity",
 				async () => {
 					await reset();
 					await conn.query("UPDATE resultados SET COD_ACAO=6");
 					await conn.query(
 						"UPDATE parametros SET HABILITAR_CLIENTES_BLOQUEADOS='S'",
 					);
-					const r = await run(input({ confirmInactivation: true }));
+					await assert.rejects(
+						run(input({ confirmInactivation: true, blockApprovalRequired: false })),
+						{ code: "TELEPHONY_FINISH_CHANGED" },
+					);
+					const command = input({ confirmInactivation: true, blockApprovalRequired: true });
+					const r = await run(command);
 					assert.equal(r.successorScheduleId, null);
 					const [[c]] = await conn.query(
 						"SELECT ATIVO FROM clientes",
 					);
-					assert.equal(c.ATIVO, "NAO");
-					const [[b]] = await conn.query(
-						"SELECT CODIGO_CAMPANHA_CLIENTE FROM cliente_bloqueado",
+					assert.equal(c.ATIVO, "SIM");
+					const [requests] = await conn.query(
+						"SELECT CODIGO,CODIGO_CAMPANHA_CLIENTE,BLOQUEADO FROM cliente_bloqueado",
 					);
-					assert.equal(b.CODIGO_CAMPANHA_CLIENTE, 41);
+					assert.deepEqual(requests, [{ CODIGO: r.blockRequestId, CODIGO_CAMPANHA_CLIENTE: 41, BLOQUEADO: "N" }]);
+					assert.deepEqual(await run(command), r);
+					assert.equal((await conn.query("SELECT CLIENTE FROM motivo_desativacao_cliente"))[0].length, 0);
 				},
 			);
+			await t.test("keeps direct inactivation when the queue is off", async () => {
+				await reset();
+				await conn.query("UPDATE resultados SET COD_ACAO=6");
+				const receipt = await run(input({ confirmInactivation: true, blockApprovalRequired: false }));
+				assert.equal(receipt.blockRequestId, undefined);
+				assert.equal((await conn.query("SELECT ATIVO FROM clientes"))[0][0].ATIVO, "NAO");
+				assert.equal((await conn.query("SELECT CLIENTE FROM motivo_desativacao_cliente"))[0][0].CLIENTE, 3);
+				assert.equal((await conn.query("SELECT CODIGO FROM cliente_bloqueado"))[0].length, 0);
+			});
+			await t.test("ordinary finishes preserve inactivation while administrative blocking is enabled", async () => {
+				await reset();
+				await conn.query("UPDATE clientes SET ATIVO='NAO'");
+				await conn.query("UPDATE parametros SET HABILITAR_CLIENTES_BLOQUEADOS='S'");
+				await run(input());
+				assert.equal((await conn.query("SELECT ATIVO FROM clientes"))[0][0].ATIVO, "NAO");
+			});
 			await t.test(
 				"sale and proposal and survey are committed together with the same history",
 				async () => {

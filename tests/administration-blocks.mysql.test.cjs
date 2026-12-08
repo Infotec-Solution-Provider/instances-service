@@ -13,7 +13,7 @@ const {
 } = require("../dist/tenant-database/administration-actions");
 
 test(
-	"G23 closes approved requests exactly once and preserves the CRM record",
+	"G23 inactivates on approval, preserves status on rejection and closes requests exactly once",
 	{
 		skip: process.env.RUN_TENANT_MYSQL_TESTS !== "true",
 	},
@@ -26,6 +26,7 @@ test(
 		const admin = await mysql.createConnection({
 			...server,
 			multipleStatements: true,
+			timezone: "+00:00",
 		});
 		const database = `g23_fixture_${process.pid}_${Date.now()}`;
 		const db = new TenantDatabase(async (tenant) => ({
@@ -41,6 +42,9 @@ test(
 		await admin.query(`CREATE DATABASE \`${database}\` DEFAULT CHARACTER SET utf8mb4; USE \`${database}\`;
 		CREATE TABLE operadores (CODIGO INT PRIMARY KEY,ATIVO CHAR(3),NIVEL VARCHAR(15),SETOR INT) ENGINE=InnoDB;
 		CREATE TABLE clientes (CODIGO INT PRIMARY KEY,RAZAO VARCHAR(80),ATIVO CHAR(3),SETOR INT) ENGINE=InnoDB;
+		CREATE TABLE motivo_desativacao_cliente (
+			OPERADOR INT NOT NULL,CLIENTE INT NOT NULL,DATAHORA TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,MOTIVO TEXT NOT NULL
+		) ENGINE=InnoDB;
 		CREATE TABLE campanhas (CODIGO INT PRIMARY KEY,NOME VARCHAR(80)) ENGINE=InnoDB;
 		CREATE TABLE campanhas_clientes (CODIGO INT PRIMARY KEY,CLIENTE INT,CAMPANHA INT,RESULTADO INT,CONCLUIDO CHAR(3)) ENGINE=InnoDB;
 		CREATE TABLE cliente_bloqueado (
@@ -49,12 +53,13 @@ test(
 			FOREIGN KEY (CODIGO_CAMPANHA_CLIENTE) REFERENCES campanhas_clientes(CODIGO)
 		) ENGINE=InnoDB;
 		INSERT INTO operadores VALUES (7,'SIM','ADMIN',1),(8,'SIM','OPERADOR',1),(9,'SIM','ADMIN',1);
-		INSERT INTO clientes VALUES (11,'Cliente A','NAO',1),(12,'Cliente B','NAO',2),(13,'Cliente C','SIM',1),(14,'Cliente D','NAO',1);
+		INSERT INTO clientes VALUES (11,'Cliente A','SIM',1),(12,'Cliente B','NAO',2),(13,'Cliente C','SIM',1),(14,'Cliente D','NAO',1),(15,'Cliente E','SIM',1);
+		INSERT INTO motivo_desativacao_cliente VALUES (1,15,'2024-01-15 12:30:00','Motivo anterior');
 		INSERT INTO campanhas VALUES (50,'Campanha A');
-		INSERT INTO campanhas_clientes VALUES (101,11,50,81,'SIM'),(102,11,50,77,'SIM'),(103,12,50,81,'SIM'),(104,13,50,81,'SIM'),(105,14,50,81,'NAO');
+		INSERT INTO campanhas_clientes VALUES (101,11,50,81,'SIM'),(102,11,50,77,'SIM'),(103,12,50,81,'SIM'),(104,13,50,81,'SIM'),(105,14,50,81,'NAO'),(106,15,50,81,'SIM');
 		INSERT INTO cliente_bloqueado VALUES
 			(1,101,'N','2024-01-15 12:30:00'),(2,102,'N','2024-01-15 12:30:00'),(3,103,'N','2024-01-15 12:30:00'),
-			(4,104,'N','2024-01-15 12:30:00'),(5,105,'N','2024-01-15 12:30:00'),(6,101,'N','2024-01-15 12:30:00');
+			(4,104,'N','2024-01-15 12:30:00'),(5,105,'N','2024-01-15 12:30:00'),(6,101,'N','2024-01-15 12:30:00'),(7,106,'N','2024-01-15 12:30:00');
 	`);
 		await admin.query(
 			readFileSync(
@@ -92,15 +97,10 @@ test(
 		await assert.rejects(preview([1], "approve", 8), {
 			code: "TENANT_ADMINISTRATION_FORBIDDEN",
 		});
-		const active = await preview([1, 4]);
-		assert.equal(active.executionAvailable, false);
-		assert.match(active.blockedReason, /inativos/);
 		const open = await preview([5]);
 		assert.equal(open.executionAvailable, false);
 		assert.match(open.blockedReason, /concluídos/);
-		const rejected = await preview([1], "reject");
-		assert.equal(rejected.executionAvailable, false);
-		await assert.rejects(run("apply", applyArgs(rejected, [1], "reject")), {
+		await assert.rejects(run("apply", applyArgs(open, [5])), {
 			code: "TENANT_ADMINISTRATION_ACTION_UNAVAILABLE",
 		});
 
@@ -142,10 +142,25 @@ test(
 			{
 				customerId: 11,
 				customerName: "Cliente A",
-				beforeActive: "NAO",
+				beforeActive: "SIM",
 				afterActive: "NAO",
 			},
 		]);
+		await admin.query(
+			"ALTER TABLE crm_administration_actions MODIFY review_json VARCHAR(1) NOT NULL",
+		);
+		await assert.rejects(run("apply", applyArgs(current, [1, 2])), {
+			code: "TENANT_TRANSACTION_QUERY_FAILED",
+		});
+		assert.deepEqual(await preview([1, 2]), current);
+		const [uncommittedReasons] = await admin.query(
+			"SELECT CLIENTE FROM motivo_desativacao_cliente WHERE CLIENTE=11",
+		);
+		assert.deepEqual(uncommittedReasons, []);
+		await admin.query(
+			"ALTER TABLE crm_administration_actions MODIFY review_json MEDIUMTEXT NOT NULL",
+		);
+
 		const confirmation = applyArgs(current, [1, 2]);
 		const other = applyArgs(await preview([1, 2], "approve", 9), [1, 2]);
 
@@ -204,6 +219,20 @@ test(
 		assert.deepEqual(audit, [
 			{ actor_id: winningActor, decision: "approve", affected: 2 },
 		]);
+		const [reasons] = await admin.query(
+			"SELECT OPERADOR,CLIENTE,DATAHORA,MOTIVO FROM motivo_desativacao_cliente WHERE CLIENTE=11",
+		);
+		assert.deepEqual(
+			reasons.map(({ OPERADOR, CLIENTE, MOTIVO }) => [
+				OPERADOR,
+				CLIENTE,
+				MOTIVO,
+			]),
+			[[winningActor, 11, "Bloqueio aprovado na fila administrativa."]],
+		);
+		assert.ok(
+			Math.abs(Date.now() - reasons[0].DATAHORA.getTime()) < 600_000,
+		);
 
 		const retry = applyArgs(await preview([6]), [6]);
 		const retryReceipt = {
@@ -220,5 +249,48 @@ test(
 			[retry.operationId],
 		);
 		assert.equal(retryAudits[0].quantity, 1);
+
+		const rejection = await preview([4, 5], "reject");
+		assert.equal(rejection.executionAvailable, true);
+		assert.deepEqual(
+			rejection.effects.changes.map(({ beforeActive, afterActive }) => [
+				beforeActive,
+				afterActive,
+			]),
+			[
+				["SIM", "SIM"],
+				["NAO", "NAO"],
+			],
+		);
+		assert.equal(
+			(await run("apply", applyArgs(rejection, [4, 5], "reject")))
+				.affected,
+			2,
+		);
+		await assert.rejects(preview([4, 5], "reject"), {
+			code: "TENANT_ADMINISTRATION_SELECTION_CHANGED",
+		});
+		const [rejected] = await admin.query(
+			"SELECT c.ATIVO,cc.RESULTADO,b.BLOQUEADO FROM clientes c JOIN campanhas_clientes cc ON cc.CLIENTE=c.CODIGO JOIN cliente_bloqueado b ON b.CODIGO_CAMPANHA_CLIENTE=cc.CODIGO WHERE b.CODIGO IN (4,5) ORDER BY b.CODIGO",
+		);
+		assert.deepEqual(rejected.map(Object.values), [
+			["SIM", 81, "S"],
+			["NAO", 81, "S"],
+		]);
+		const [rejectionAudit] = await admin.query(
+			"SELECT actor_id,decision,affected FROM crm_administration_actions WHERE decision='reject'",
+		);
+		assert.deepEqual(rejectionAudit, [
+			{ actor_id: 7, decision: "reject", affected: 2 },
+		]);
+
+		const historic = applyArgs(await preview([7]), [7]);
+		assert.equal((await run("apply", historic)).affected, 1);
+		const [preservedReasons] = await admin.query(
+			"SELECT OPERADOR,CLIENTE,CAST(DATAHORA AS CHAR) AS date,MOTIVO FROM motivo_desativacao_cliente WHERE CLIENTE<>11",
+		);
+		assert.deepEqual(preservedReasons.map(Object.values), [
+			[1, 15, "2024-01-15 12:30:00", "Motivo anterior"],
+		]);
 	},
 );

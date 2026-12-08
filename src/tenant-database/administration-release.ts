@@ -1,8 +1,4 @@
-import {
-	AdministrationFault,
-	checkSchema,
-	readSnapshot,
-} from "./administration-snapshot";
+import { AdministrationFault, readSnapshot } from "./administration-snapshot";
 import type { Row } from "./administration-snapshot";
 import type { TenantTransaction } from "./transaction";
 
@@ -11,8 +7,6 @@ export const RELEASE_TABLES = [
 	"campanhas_clientes",
 	"fidelizacoes",
 ] as const;
-// Rediscagens e agendas reservadas pelo motor CRM têm fluxos próprios.
-const protectedAgendaTypes = new Set(["-100", "-240", "-250", "-260", "-270"]);
 const slots = (values: unknown[]) => values.map(() => "?").join(",");
 const validDate = (value: Row[string] | undefined) =>
 	typeof value === "string" &&
@@ -43,50 +37,53 @@ export async function readRelease(
 	)
 		throw new AdministrationFault("SELECTION_CHANGED");
 
-	await checkSchema(tx.execute, { campanhas_clientes: ["AGENDA"] });
-	const agendaById = new Map(
-		(
-			await tx.execute<{ id: number; agenda: string | null }[]>(
-				`SELECT CODIGO AS id,CAST(AGENDA AS CHAR) AS agenda FROM campanhas_clientes WHERE CLIENTE IN (${slots(customerIds)}) AND CONCLUIDO='NAO' ORDER BY CODIGO LIMIT 501${lock ? " FOR UPDATE" : ""}`,
-				customerIds,
-			)
-		).map((row) => [Number(row.id), row.agenda]),
-	);
-	if (
-		agendaById.size !== snapshot.schedules.length ||
-		snapshot.schedules.some((row) => !agendaById.has(Number(row["CODIGO"])))
-	)
-		throw new AdministrationFault("SELECTION_CHANGED");
-
+	// The Delphi customer record uses the highest loyalty code per customer.
+	// A batch applies that same operation independently to each selected customer.
 	const latestByCustomer = new Map<string, Row>();
 	for (const row of snapshot.loyalties)
 		latestByCustomer.set(String(row["CLIENTE"]), row);
+	const customersWithSchedules = new Set(
+		snapshot.schedules.map((row) => String(row["CLIENTE"])),
+	);
 	const loyalties = [...latestByCustomer.values()].filter(
-		(row) => Number(row["QTDE_FIDELIZAR"]) > 0,
+		(row) =>
+			customersWithSchedules.has(String(row["CLIENTE"])) &&
+			row["QTDE_FIDELIZAR"] !== "0",
 	);
 	const schedules = snapshot.schedules.filter(
 		(row) =>
-			row["FIDELIZA"] === "S" &&
-			Number(row["OPERADOR"]) > 0 &&
-			!protectedAgendaTypes.has(
-				String(agendaById.get(Number(row["CODIGO"]))),
-			),
+			latestByCustomer.has(String(row["CLIENTE"])) &&
+			row["OPERADOR"] !== "0",
 	);
 	const ongoing = snapshot.schedules.some((row) => {
 		const start = validDate(row["DATA_HORA_LIG"]);
 		const end = validDate(row["DATA_HORA_FIM"]);
 		return start !== null && (end === null || start > end);
 	});
-	const blockedReason = ongoing
-		? "Há um atendimento telefônico em andamento na seleção. Aguarde a conclusão e refaça a prévia."
-		: loyalties.length || schedules.length
-			? null
-			: "Nenhuma fidelização ou agenda fidelizada selecionada precisa ser liberada.";
+	let blockedReason = null;
+	if (ongoing)
+		blockedReason =
+			"Há um atendimento telefônico em andamento na seleção. Aguarde a conclusão e refaça a prévia.";
+	else if (
+		snapshot.customers.some(
+			(row) => !customersWithSchedules.has(String(row["CODIGO"])),
+		)
+	)
+		blockedReason = "A seleção contém clientes sem agenda pendente.";
+	else if (
+		snapshot.customers.some(
+			(row) => !latestByCustomer.has(String(row["CODIGO"])),
+		)
+	)
+		blockedReason =
+			"A seleção contém clientes sem registro de fidelização.";
+	else if (!loyalties.length && !schedules.length)
+		blockedReason =
+			"O saldo de fidelização já está zerado e as agendas pendentes já estão públicas.";
 	return {
 		mode: "release" as const,
 		customerIds,
 		snapshot,
-		agendaTypes: [...agendaById],
 		effects: { loyalties, schedules },
 		blockedReason,
 	};
@@ -99,7 +96,7 @@ export async function applyRelease(
 	const { schedules, loyalties } = review.effects;
 	if (schedules.length) {
 		const result = await tx.execute<{ affectedRows: number }>(
-			`UPDATE campanhas_clientes SET OPERADOR=0,FIDELIZA=NULL WHERE CODIGO IN (${slots(schedules)}) AND CONCLUIDO='NAO' AND OPERADOR>0 AND FIDELIZA='S'`,
+			`UPDATE campanhas_clientes SET OPERADOR=0 WHERE CODIGO IN (${slots(schedules)}) AND CONCLUIDO='NAO' AND NOT (OPERADOR <=> 0)`,
 			schedules.map((row) => Number(row["CODIGO"])),
 		);
 		if (result.affectedRows !== schedules.length)
@@ -107,7 +104,7 @@ export async function applyRelease(
 	}
 	if (loyalties.length) {
 		const result = await tx.execute<{ affectedRows: number }>(
-			`UPDATE fidelizacoes SET QTDE_FIDELIZAR=0 WHERE CODIGO IN (${slots(loyalties)}) AND QTDE_FIDELIZAR>0`,
+			`UPDATE fidelizacoes SET QTDE_FIDELIZAR=0 WHERE CODIGO IN (${slots(loyalties)}) AND NOT (QTDE_FIDELIZAR <=> 0)`,
 			loyalties.map((row) => Number(row["CODIGO"])),
 		);
 		if (result.affectedRows !== loyalties.length)

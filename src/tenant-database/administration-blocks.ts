@@ -7,6 +7,9 @@ export const BLOCK_TABLES = [
 	"campanhas",
 	"cliente_bloqueado",
 ];
+export const BLOCK_APPROVE_TABLES = ["motivo_desativacao_cliente"];
+
+const approvalReason = "Bloqueio aprovado na fila administrativa.";
 
 type Decision = "approve" | "reject";
 type Request = {
@@ -56,6 +59,16 @@ export async function readBlockDecision(
 			...(sector === null ? [] : ["SETOR"]),
 		],
 		campanhas: ["CODIGO", "NOME"],
+		...(decision === "approve"
+			? {
+					motivo_desativacao_cliente: [
+						"OPERADOR",
+						"CLIENTE",
+						"DATAHORA",
+						"MOTIVO",
+					],
+				}
+			: {}),
 	});
 	const selection = await tx.execute<
 		{ id: number; scheduleId: number; customerId: number }[]
@@ -134,15 +147,19 @@ export async function readBlockDecision(
 		};
 	});
 	let blockedReason: string | null = null;
-	if (decision === "reject")
-		blockedReason =
-			"A reprovação depende da definição do que deve ocorrer com o cliente após a decisão.";
-	else if (customers.some((customer) => customer.active !== "NAO"))
-		blockedReason =
-			"A aprovação exige que todos os clientes selecionados já estejam inativos.";
-	else if (schedules.some((schedule) => schedule.completed !== "SIM"))
-		blockedReason =
-			"A aprovação exige que os atendimentos de origem estejam concluídos.";
+	if (decision === "approve") {
+		if (
+			customers.some(
+				(customer) =>
+					customer.active !== "SIM" && customer.active !== "NAO",
+			)
+		)
+			blockedReason =
+				"A aprovação exige que todos os clientes tenham uma situação cadastral definida.";
+		else if (schedules.some((schedule) => schedule.completed !== "SIM"))
+			blockedReason =
+				"A aprovação exige que os atendimentos de origem estejam concluídos.";
+	}
 	return {
 		items,
 		decision,
@@ -153,7 +170,10 @@ export async function readBlockDecision(
 				customerId: customer.id,
 				customerName: customer.name,
 				beforeActive: customer.active ?? "",
-				afterActive: customer.active ?? "",
+				afterActive:
+					decision === "approve" && customer.active === "SIM"
+						? "NAO"
+						: (customer.active ?? ""),
 			})),
 		},
 	};
@@ -163,13 +183,43 @@ export async function applyBlockDecision(
 	tx: TenantTransaction,
 	review: Awaited<ReturnType<typeof readBlockDecision>>,
 	decision: Decision,
+	actorId: number,
 ) {
-	if (
-		decision !== "approve" ||
-		review.decision !== decision ||
-		review.blockedReason
-	)
+	if (review.decision !== decision || review.blockedReason)
 		throw new AdministrationFault("ACTION_UNAVAILABLE");
+	const inactivateIds = review.effects.changes
+		.filter(
+			(change) =>
+				change.beforeActive === "SIM" && change.afterActive === "NAO",
+		)
+		.map((change) => change.customerId);
+	if (inactivateIds.length) {
+		const updated = await tx.execute<{ affectedRows: number }>(
+			`UPDATE clientes SET ATIVO='NAO' WHERE CODIGO IN (${slots(inactivateIds)}) AND ATIVO='SIM'`,
+			inactivateIds,
+		);
+		if (updated.affectedRows !== inactivateIds.length)
+			throw new AdministrationFault("SELECTION_CHANGED");
+		// These clients are already locked by the preview recheck. A separate range
+		// lock on the legacy reason table would lock unrelated client records.
+		const missingReasons = await tx.execute<{ id: number }[]>(
+			`SELECT c.CODIGO AS id FROM clientes c LEFT JOIN motivo_desativacao_cliente prior ON prior.CLIENTE=c.CODIGO
+			WHERE c.CODIGO IN (${slots(inactivateIds)}) AND prior.CLIENTE IS NULL ORDER BY c.CODIGO`,
+			inactivateIds,
+		);
+		if (missingReasons.length) {
+			const reasonRows = await tx.execute<{ affectedRows: number }>(
+				`INSERT INTO motivo_desativacao_cliente (OPERADOR,CLIENTE,DATAHORA,MOTIVO) VALUES ${missingReasons.map(() => "(?,?,@inpulse_crm_transfer_at,?)").join(",")}`,
+				missingReasons.flatMap(({ id }) => [
+					actorId,
+					id,
+					approvalReason,
+				]),
+			);
+			if (reasonRows.affectedRows !== missingReasons.length)
+				throw new AdministrationFault("ACTION_WRITE_FAILED");
+		}
+	}
 	const ids = review.items.map((item) => item.id);
 	const result = await tx.execute<{ affectedRows: number }>(
 		`UPDATE cliente_bloqueado SET BLOQUEADO='S',DATA_HORA_CRIACAO=DATA_HORA_CRIACAO

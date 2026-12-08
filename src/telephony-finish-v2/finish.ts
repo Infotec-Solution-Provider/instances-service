@@ -237,6 +237,8 @@ export async function finishTelephonyV2(
 	const action = Number(result["COD_ACAO"]),
 		next = successorDate(action, c.scheduleDate, now);
 	if (c.scheduleDate && next) await requireHolidaySchedulingAllowed(tx, next);
+	const blockQueueEnabled = enabled(params["HABILITAR_CLIENTES_BLOQUEADOS"]);
+	const requestBlock = action === 6 && blockQueueEnabled;
 	if (!c.observation && !enabled(params["PERMITE_FINALIZAR_SEM_OBS"]))
 		return refuse("Informe a observação do atendimento.");
 	const phaseRequired =
@@ -268,9 +270,11 @@ export async function finishTelephonyV2(
 				: "Este resultado não delega atendimento.",
 		);
 	if (action === 6 && !c.confirmInactivation)
-		return refuse("Confirme a inativação do cliente.");
+		return refuse(requestBlock ? "Confirme a solicitação de bloqueio." : "Confirme a inativação do cliente.");
 	if (c.confirmInactivation && action !== 6)
 		return refuse("Este resultado não inativa o cliente.");
+	if (c.blockApprovalRequired !== undefined && (action !== 6 || c.blockApprovalRequired !== requestBlock))
+		return conflict("A regra de bloqueio mudou. Reabra a finalização e confirme o efeito atual.");
 	if (c.priority && enabled(params["OCULTAR_ALTAPRIORIDADE"]))
 		return refuse("Alta prioridade não está disponível.");
 	if (enabled(result["PROPOSTA"]) !== Boolean(c.proposalValue))
@@ -549,7 +553,16 @@ export async function finishTelephonyV2(
 		);
 		if (!successorScheduleId) return conflict();
 	}
-	if (action === 6) {
+	let blockRequestId: number | undefined;
+	if (requestBlock) {
+		blockRequestId = ack(
+			await tx.execute(
+				"INSERT INTO cliente_bloqueado (CODIGO_CAMPANHA_CLIENTE,BLOQUEADO) VALUES (?,'N')",
+				[scheduleId],
+			),
+		);
+		if (!blockRequestId) return conflict();
+	} else if (action === 6) {
 		await tx.execute("UPDATE clientes SET ATIVO='NAO' WHERE CODIGO=?", [
 			customer["CODIGO"],
 		]);
@@ -569,16 +582,11 @@ export async function finishTelephonyV2(
 					],
 				),
 			);
-		if (enabled(params["HABILITAR_CLIENTES_BLOQUEADOS"]))
-			ack(
-				await tx.execute(
-					"INSERT INTO cliente_bloqueado (CODIGO_CAMPANHA_CLIENTE,BLOQUEADO) VALUES (?,'N')",
-					[scheduleId],
-				),
-			);
 	} else
 		await tx.execute(
-			"UPDATE clientes SET ATIVO='SIM',OPERADOR_LOGIN=? WHERE CODIGO=?",
+			blockQueueEnabled
+				? "UPDATE clientes SET OPERADOR_LOGIN=? WHERE CODIGO=?"
+				: "UPDATE clientes SET ATIVO='SIM',OPERADOR_LOGIN=? WHERE CODIGO=?",
 			[actor["LOGIN"], customer["CODIGO"]],
 		);
 	await tx.execute(
@@ -647,6 +655,7 @@ export async function finishTelephonyV2(
 		historyId,
 		saleId,
 		finishedAt: now,
+		...(blockRequestId !== undefined ? { blockRequestId } : {}),
 	};
 	await hooks.afterFinish?.(tx, {
 		actorId,

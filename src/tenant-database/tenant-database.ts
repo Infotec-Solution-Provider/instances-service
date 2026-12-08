@@ -172,7 +172,16 @@ export class TenantDatabase {
 					operation === scheduleCreateOperation ||
 					operation === "telephony.schedule.finish.v2" ||
 					operation === "telephony.runtime",
-				operation === "crm.attendance.manual" || operation === "crm.administration.transfer" || operation === noActionConfirmOperation || operation === "crm.schedule.correct-result" || operation === "crm.campaign.repair" || operation === "crm.customer.write" || operation === "telephony.schedule.finish" || operation === "telephony.schedule.finish.v2" || operation === "telephony.runtime",
+				operation === "crm.attendance.manual" ||
+					operation === "crm.administration.transfer" ||
+					operation === administrationActionsOperation ||
+					operation === noActionConfirmOperation ||
+					operation === "crm.schedule.correct-result" ||
+					operation === "crm.campaign.repair" ||
+					operation === "crm.customer.write" ||
+					operation === "telephony.schedule.finish" ||
+					operation === "telephony.schedule.finish.v2" ||
+					operation === "telephony.runtime",
 			);
 			outcome = "COMMITTED";
 			code = "OK";

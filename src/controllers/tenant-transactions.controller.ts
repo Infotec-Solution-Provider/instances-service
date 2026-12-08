@@ -10,6 +10,7 @@ import { Router } from "express";
 import { getTenantDatabase } from "../services/tenant-database.service";
 import { TenantDatabaseError } from "../tenant-database/error";
 import { erpPurchasesOperation, erpPurchasesTables, importErpPurchases, parseErpPurchases } from "../tenant-database/erp-purchases-import";
+import { applyFinalizationBlockRequest } from "../tenant-database/telephony-block-request";
 import {
 	noActionConfirmOperation,
 	noActionOperation,
@@ -117,6 +118,7 @@ interface Batch {
 	operation: string;
 	campaignId?: number;
 	scheduleId?: number;
+	blockApprovalRequired?: boolean;
 	proposalScope?: ProposalScope;
 	recordingCall?: LegacyRecordingCall;
 	customerId?: number;
@@ -346,6 +348,9 @@ function parseBatch(value: unknown): Batch {
 		return questionBatch(batch);
 	const generation = batch["operation"] === "crm.campaign.generate";
 	const finish = batch["operation"] === "telephony.schedule.finish";
+	const blockApprovalRequired = batch["blockApprovalRequired"];
+	if (blockApprovalRequired !== undefined && (!finish || typeof blockApprovalRequired !== "boolean"))
+		return invalid();
 	const survey = finish && batch["surveyQuestions"] !== undefined;
 	const recordingCall = batch["recordingCall"];
 	if (recordingCall !== undefined && (!finish || !isLegacyRecordingCall(recordingCall))) return invalid();
@@ -399,7 +404,7 @@ function parseBatch(value: unknown): Batch {
 					"tables",
 					"statements",
 					...(generation ? ["campaignId"] : []),
-					...(finish ? ["scheduleId", "surveyQuestions", "recordingCall"] : []),
+					...(finish ? ["scheduleId", "surveyQuestions", "recordingCall", "blockApprovalRequired"] : []),
 				].includes(key),
 		) ||
 		(generation &&
@@ -550,6 +555,7 @@ function parseBatch(value: unknown): Batch {
 				: "telephony.schedule.edit",
 		...(generation ? { campaignId: Number(batch["campaignId"]) } : {}),
 		...(finish ? { scheduleId: Number(batch["scheduleId"]) } : {}),
+		...(blockApprovalRequired !== undefined ? { blockApprovalRequired } : {}),
 		...(recordingCall ? { recordingCall } : {}),
 		...(survey
 			? {
@@ -1059,6 +1065,8 @@ export function createTenantTransactionsRouter(
 								: {}),
 						});
 					}
+					if (batch.operation === "telephony.schedule.finish")
+						await applyFinalizationBlockRequest(tx, batch.scheduleId!, batch.blockApprovalRequired);
 					if (recordingCall && historyId) await linkLegacyRecordingHistory(tx, recordingCall, batch.scheduleId!, historyId);
 					if (
 						batch.operation === "crm.customer.write" &&
@@ -1131,6 +1139,7 @@ export function createTenantTransactionsRouter(
 									"TENANT_IMPORT_OPERATION_REUSED",
 									"TENANT_TELEPHONY_FINISH_V2_REQUIRED",
 								holidayBlockedCode,
+									"TENANT_TELEPHONY_BLOCK_MODE_CHANGED",
 							  ].includes(safe.code)
 							? 409
 							: 503,

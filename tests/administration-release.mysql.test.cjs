@@ -49,14 +49,23 @@ test(
 			CODIGO INT PRIMARY KEY,CLIENTE INT,OPERADOR_CRIACAO INT,CC_CODIGO INT,QTDE_FIDELIZAR INT,INDEX (CLIENTE)
 		) ENGINE=InnoDB;
 		INSERT INTO operadores VALUES (7,'Admin','SIM','ADMIN',1),(8,'Operator','SIM','ATIVO',1),(9,'Admin 2','SIM','ADMIN',1);
-		INSERT INTO clientes VALUES (11,'Cliente A',8,50,1),(12,'Cliente B',8,51,2),(13,'Cliente C',8,50,1);
+		INSERT INTO clientes VALUES
+			(11,'Cliente A',8,50,1),(12,'Cliente B',8,51,2),(13,'Cliente C',8,50,1),
+			(14,'Sem fidelização',8,50,1),(15,'Sem agenda pendente',8,50,1),(16,'Saldo zerado',8,50,1);
 		INSERT INTO campanhas_clientes VALUES
 			(101,11,50,8,'NAO','S','2026-12-10',NULL,NULL,0),
 			(102,11,51,8,'NAO',NULL,'2026-12-10',NULL,NULL,0),
 			(103,11,50,8,'SIM','S','2026-12-01','2026-12-01 12:00:00','2026-12-01 12:10:00',0),
 			(104,11,51,8,'NAO','S','2026-12-10',NULL,NULL,-100),
-			(105,13,50,8,'NAO','S','2026-12-10',NULL,NULL,0);
-		INSERT INTO fidelizacoes VALUES (1,11,8,103,3),(2,11,8,103,2),(3,13,8,105,4);
+			(105,13,50,8,'NAO','S','2026-12-10',NULL,NULL,0),
+			(106,11,51,-2,'NAO','N','2026-11-30',NULL,NULL,-260),
+			(107,11,50,0,'NAO','S','2026-12-10',NULL,NULL,0),
+			(108,13,51,NULL,'NAO',NULL,'2026-12-10',NULL,NULL,0),
+			(109,14,50,8,'NAO','S','2026-12-10',NULL,NULL,0),
+			(110,15,50,8,'SIM','S','2026-11-30','2026-11-30 12:00:00','2026-11-30 12:10:00',0),
+			(111,16,50,8,'NAO','N','2026-12-10',NULL,NULL,0);
+		INSERT INTO fidelizacoes VALUES
+			(1,11,8,103,3),(2,11,8,103,2),(3,13,8,105,4),(4,15,8,110,2),(5,16,8,111,0);
 	`);
 		const run = (action, args, actorId = 7) => {
 			const command = parseAdministrationAction({
@@ -90,11 +99,29 @@ test(
 			code: "TENANT_ADMINISTRATION_FORBIDDEN",
 		});
 
+		for (const [customerId, reason] of [
+			[14, /sem registro de fidelização/],
+			[15, /sem agenda pendente/],
+		]) {
+			const customerIds = [11, customerId];
+			const ineligible = await run("preview", { customerIds });
+			assert.equal(ineligible.executionAvailable, false);
+			assert.match(ineligible.blockedReason, reason);
+			await assert.rejects(
+				run("apply", {
+					customerIds,
+					operationId: randomUUID(),
+					version: ineligible.version,
+				}),
+				{ code: "TENANT_ADMINISTRATION_ACTION_UNAVAILABLE" },
+			);
+		}
+
 		const review = await run("preview", { customerIds: [11, 13] });
 		assert.equal(review.executionAvailable, true);
 		assert.deepEqual(
 			review.effects.schedules.map((row) => row.CODIGO),
-			["101", "105"],
+			["101", "102", "104", "105", "106", "108"],
 		);
 		assert.deepEqual(
 			review.effects.loyalties.map((row) => row.CODIGO),
@@ -134,7 +161,21 @@ test(
 		);
 		assert.deepEqual(
 			unchanged.map((row) => row.QTDE_FIDELIZAR),
-			[3, 2, 4],
+			[3, 2, 4, 2, 0],
+		);
+		const [unchangedSchedules] = await admin.query(
+			"SELECT CODIGO,OPERADOR FROM campanhas_clientes WHERE CODIGO IN (101,102,104,105,106,108) ORDER BY CODIGO",
+		);
+		assert.deepEqual(
+			unchangedSchedules.map((row) => Object.values(row)),
+			[
+				[101, 8],
+				[102, 8],
+				[104, 8],
+				[105, 8],
+				[106, -2],
+				[108, null],
+			],
 		);
 		assert.deepEqual(
 			await run("receipt", { operationId: apply.operationId }),
@@ -168,11 +209,17 @@ test(
 		assert.deepEqual(
 			agendas.map((row) => Object.values(row)),
 			[
-				[101, 0, null],
-				[102, 8, null],
+				[101, 0, "S"],
+				[102, 0, null],
 				[103, 8, "S"],
-				[104, 8, "S"],
-				[105, 0, null],
+				[104, 0, "S"],
+				[105, 0, "S"],
+				[106, 0, "N"],
+				[107, 0, "S"],
+				[108, 0, null],
+				[109, 8, "S"],
+				[110, 8, "S"],
+				[111, 8, "N"],
 			],
 		);
 		const [counters] = await admin.query(
@@ -180,7 +227,7 @@ test(
 		);
 		assert.deepEqual(
 			counters.map((row) => row.QTDE_FIDELIZAR),
-			[3, 0, 0],
+			[3, 0, 0, 2, 0],
 		);
 		const [customers] = await admin.query(
 			"SELECT OPERADOR,COD_CAMPANHA FROM clientes ORDER BY CODIGO",
@@ -190,6 +237,9 @@ test(
 			[
 				[8, 50],
 				[8, 51],
+				[8, 50],
+				[8, 50],
+				[8, 50],
 				[8, 50],
 			],
 		);
@@ -204,5 +254,35 @@ test(
 				affected: 2,
 			},
 		]);
+		const repeat = await run("preview", { customerIds: [11] });
+		assert.equal(repeat.executionAvailable, false);
+		assert.match(repeat.blockedReason, /já está zerado/);
+		assert.deepEqual(repeat.effects, { loyalties: [], schedules: [] });
+
+		const customerIds = [16];
+		const individual = await run("preview", { customerIds });
+		assert.equal(individual.executionAvailable, true);
+		assert.deepEqual(individual.effects.loyalties, []);
+		assert.deepEqual(
+			individual.effects.schedules.map((row) => row.CODIGO),
+			["111"],
+		);
+		const individualOperation = randomUUID();
+		assert.deepEqual(
+			await run("apply", {
+				customerIds,
+				operationId: individualOperation,
+				version: individual.version,
+			}),
+			{
+				operationId: individualOperation,
+				status: "applied",
+				affected: 1,
+			},
+		);
+		const [individualSchedule] = await admin.query(
+			"SELECT OPERADOR,FIDELIZA FROM campanhas_clientes WHERE CODIGO=111",
+		);
+		assert.deepEqual(individualSchedule, [{ OPERADOR: 0, FIDELIZA: "N" }]);
 	},
 );

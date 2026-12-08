@@ -4,6 +4,7 @@ import {
 	hash,
 } from "./administration-snapshot";
 import {
+	BLOCK_APPROVE_TABLES,
 	BLOCK_TABLES,
 	applyBlockDecision,
 	readBlockDecision,
@@ -98,7 +99,11 @@ export function parseAdministrationAction(value: unknown): Command {
 
 export function administrationActionTables(command: Command) {
 	if (command.action === "receipt") return ["operadores", auditTable];
-	const tables = command.kind === "release" ? RELEASE_TABLES : BLOCK_TABLES;
+	const tables = command.kind === "release"
+		? RELEASE_TABLES
+		: command.decision === "approve"
+			? [...BLOCK_TABLES, ...BLOCK_APPROVE_TABLES]
+			: BLOCK_TABLES;
 	return command.action === "apply"
 		? ["operadores", auditTable, ...tables]
 		: ["operadores", ...tables];
@@ -235,7 +240,9 @@ export async function runAdministrationAction(
 		const writeTables =
 			command.kind === "release"
 				? [auditTable, "campanhas_clientes", "fidelizacoes"]
-				: [auditTable, "cliente_bloqueado"];
+				: command.decision === "approve"
+					? [auditTable, "cliente_bloqueado", "clientes", ...BLOCK_APPROVE_TABLES]
+					: [auditTable, "cliente_bloqueado"];
 		const infrastructureBlocked = !(await auditAvailable(tx))
 			? "O registro de operações ainda não está habilitado nesta empresa."
 			: !(await checkWriteTriggers(tx, writeTables))
@@ -316,7 +323,7 @@ export async function runAdministrationAction(
 		const affected =
 			review.kind === "release"
 				? await applyRelease(tx, review.value)
-				: await applyBlockDecision(tx, review.value, review.decision);
+				: await applyBlockDecision(tx, review.value, review.decision, command.actorId);
 		const result = await tx.execute<{ affectedRows: number }>(
 			`UPDATE ${auditTable} SET affected=?,review_json=? WHERE operation_id=? AND affected=0`,
 			[affected, JSON.stringify(review.value), command.operationId],

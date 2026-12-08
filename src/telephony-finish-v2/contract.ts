@@ -29,6 +29,7 @@ export interface FinishCommand {
 	phaseContactId?: number;
 	priority?: boolean;
 	confirmInactivation?: boolean;
+	blockApprovalRequired?: boolean;
 	proposalValue?: string;
 	cancelProposals?: { id: number; version: string }[];
 	survey?: FinishSurvey;
@@ -52,6 +53,7 @@ export interface FinishV2Receipt {
 	historyId: number;
 	saleId: number | null;
 	finishedAt: string;
+	blockRequestId?: number;
 }
 export function positive(value: unknown): number {
 	if (
@@ -76,6 +78,7 @@ export function uuid(value: unknown): string {
 type InputRecord = Record<
 	| "priority"
 	| "confirmInactivation"
+	| "blockApprovalRequired"
 	| "actorId"
 	| "answers"
 	| "callId"
@@ -167,6 +170,7 @@ export function parseFinishCommand(value: unknown): FinishCommand {
 		"phaseContactId",
 		"priority",
 		"confirmInactivation",
+		"blockApprovalRequired",
 		"proposalValue",
 		"cancelProposals",
 		"survey",
@@ -192,7 +196,7 @@ export function parseFinishCommand(value: unknown): FinishCommand {
 		result.delegateOperatorId = positive(b["delegateOperatorId"]);
 	if (b["phaseContactId"] !== undefined)
 		result.phaseContactId = positive(b["phaseContactId"]);
-	for (const key of ["priority", "confirmInactivation"] as const)
+	for (const key of ["priority", "confirmInactivation", "blockApprovalRequired"] as const)
 		if (b[key] !== undefined) {
 			if (typeof b[key] !== "boolean")
 				return refuse("Confirmação inválida.");
