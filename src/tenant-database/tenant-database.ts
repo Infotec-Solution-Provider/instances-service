@@ -163,6 +163,7 @@ export class TenantDatabase {
 					operation === "crm.customer.write" ||
 					operation === erpPurchasesOperation ||
 					operation === "telephony.schedule.finish" ||
+					((operation === "telephony.schedule.edit" || operation === "crm.campaign.generate") && tables.includes("feriados")) ||
 					operation === scheduleCreateOperation ||
 					operation === "telephony.schedule.finish.v2" ||
 					operation === "telephony.runtime",

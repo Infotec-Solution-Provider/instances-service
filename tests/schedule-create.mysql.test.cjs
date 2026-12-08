@@ -8,6 +8,7 @@ const { createTenantMysqlPool } = require("../dist/tenant-database/mysql-pool");
 const {
   createSchedule, parseScheduleCreate, scheduleCreateOperation, scheduleCreateTables,
 } = require("../dist/tenant-database/schedule-create");
+const { scheduleHolidayTables } = require("../dist/tenant-database/schedule-holiday");
 
 const payload = {
   operation: scheduleCreateOperation, actorId: 1, customerId: 10, campaignId: 4,
@@ -48,13 +49,29 @@ for (const port of isolatedMysqlPorts("SCHEDULE_CREATE_MYSQL_PORTS", [14355, 143
           DATA_HORA_FIM DATETIME, DT_RESULTADO DATE, INDEX schedule_customer (CLIENTE)) ENGINE=InnoDB;
         INSERT INTO campanhas_clientes (CLIENTE, CONCLUIDO) VALUES (10,'SIM'),(10,NULL);`);
 
-      const save = changes => db.transaction("nunes", scheduleCreateOperation, scheduleCreateTables,
-        tx => createSchedule(tx, parseScheduleCreate({ ...payload, ...changes })));
+      const save = changes => {
+        const command = parseScheduleCreate({ ...payload, ...changes });
+        return db.transaction("nunes", scheduleCreateOperation, scheduleHolidayTables("nunes", scheduleCreateTables, command.scheduledAt),
+          tx => createSchedule(tx, command));
+      };
       await assert.rejects(save({ actorId: 2 }), { code: "TENANT_SCHEDULE_CREATE_FORBIDDEN" });
       await assert.rejects(save({ customerId: 11 }), { code: "TENANT_SCHEDULE_CREATE_FORBIDDEN" });
       await assert.rejects(save({ customerId: 12 }), { code: "TENANT_SCHEDULE_CREATE_INACTIVE" });
       await assert.rejects(save({ operatorId: 4 }), { code: "TENANT_SCHEDULE_CREATE_OPERATOR" });
       await assert.rejects(save({ campaignId: 999 }), { code: "TENANT_SCHEDULE_CREATE_CAMPAIGN" });
+
+      const saved = process.env.G02_ENABLED_INSTANCES;
+      process.env.G02_ENABLED_INSTANCES = "nunes";
+      try {
+        await admin.query(`CREATE TABLE parametros (CODIGO INT PRIMARY KEY, AGENDA_FERIADO VARCHAR(3)) ENGINE=InnoDB;
+          CREATE TABLE feriados (CODIGO INT PRIMARY KEY, DATA DATE) ENGINE=InnoDB;
+          INSERT INTO parametros VALUES (1,'NAO'); INSERT INTO feriados VALUES (1,'2026-12-02');`);
+        await assert.rejects(save({}), { code: "TENANT_SCHEDULE_HOLIDAY_BLOCKED" });
+        assert.equal((await admin.query("SELECT COUNT(*) AS total FROM campanhas_clientes WHERE CONCLUIDO='NAO'"))[0][0].total, 0);
+      } finally {
+        if (saved === undefined) delete process.env.G02_ENABLED_INSTANCES;
+        else process.env.G02_ENABLED_INSTANCES = saved;
+      }
 
       const results = await Promise.allSettled([save({}), save({ actorId: 3, operatorId: 5, campaignId: 5 })]);
       const winner = results.findIndex(result => result.status === "fulfilled");

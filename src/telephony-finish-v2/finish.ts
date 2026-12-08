@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { TenantTransaction } from "../tenant-database/transaction";
+import { requireHolidaySchedulingAllowed } from "../tenant-database/schedule-holiday";
 import { lockTelephonyOperator } from "../telephony-runtime/runtime";
 import {
 	nextLoyalty,
@@ -235,6 +236,7 @@ export async function finishTelephonyV2(
 	if (typeof now !== "string") return policyFailure();
 	const action = Number(result["COD_ACAO"]),
 		next = successorDate(action, c.scheduleDate, now);
+	if (c.scheduleDate && next) await requireHolidaySchedulingAllowed(tx, next);
 	if (!c.observation && !enabled(params["PERMITE_FINALIZAR_SEM_OBS"]))
 		return refuse("Informe a observação do atendimento.");
 	const phaseRequired =

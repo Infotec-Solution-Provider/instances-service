@@ -75,6 +75,8 @@ export function createCatalogOrderingRouter(
 									"TENANT_ORDERING_UNIT_UNAVAILABLE",
 									"TENANT_LOCALITY_ORDER_UNMANAGED",
 									"TENANT_LOCALITY_REVIEW_REQUIRED",
+									"TENANT_HOLIDAY_DATE_OCCUPIED",
+									"TENANT_HOLIDAY_IN_USE",
 							  ].includes(safe.code)
 							? 409
 							: 503,

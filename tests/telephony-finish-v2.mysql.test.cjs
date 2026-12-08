@@ -12,10 +12,7 @@ const { runTenantTransaction } = require("../dist/tenant-database/transaction");
 const { tenantDatabaseConfig } = require("../dist/tenant-database/config");
 const { afterTelephonyFinish } = require("../dist/telephony-runtime/runtime");
 const { parseFinishV2 } = require("../dist/telephony-finish-v2/contract");
-const ports = (process.env.FINISH_V2_MYSQL_PORTS || "")
-	.split(",")
-	.filter(Boolean)
-	.map(Number);
+const ports = require("./isolated-mysql-ports.cjs")("FINISH_V2_MYSQL_PORTS", []);
 const ddl = [
 	`CREATE TABLE operadores(CODIGO INT PRIMARY KEY,LOGIN VARCHAR(35),NOME VARCHAR(35),ATIVO VARCHAR(3),NIVEL VARCHAR(10)) ENGINE=InnoDB`,
 	`CREATE TABLE clientes(CODIGO INT PRIMARY KEY,ATIVO VARCHAR(3),OPERADOR INT,OPERADOR_LOGIN VARCHAR(35),COD_UNIDADE INT,COD_CAMPANHA INT,DATA_ULT_COMPRA DATE NULL,PERIODO_RECOMPRA INT,POSSUI_ORCAMENTO CHAR(1),POSSUI_VENDA CHAR(1),DT_ULTIMO_ORCAMENTO_VENDA DATETIME NULL) ENGINE=InnoDB`,
@@ -48,10 +45,6 @@ test(
 );
 for (const port of ports)
 	test(`finish v2 atomic effects on isolated MySQL ${port}`, async (t) => {
-		assert.ok(
-			[13555, 13480].includes(port),
-			"only this task owned local ports are permitted",
-		);
 		const database = `telephony_finish_test_${process.pid}_${port}`;
 		const conn = await mysql.createConnection({
 			host: "127.0.0.1",
@@ -170,6 +163,33 @@ for (const port of ports)
 					throw e;
 				}
 			};
+			await t.test("holiday refusal rolls back explicit finish and preserves an applied receipt after the policy changes", async () => {
+				await reset();
+				await conn.query("ALTER TABLE parametros ADD COLUMN AGENDA_FERIADO VARCHAR(3) NULL");
+				await conn.query("CREATE TABLE feriados (CODIGO INT PRIMARY KEY, DATA DATE) ENGINE=InnoDB");
+				const saved = process.env.G02_ENABLED_INSTANCES;
+				process.env.G02_ENABLED_INSTANCES = tx.tenant;
+				try {
+					await conn.query("UPDATE resultados SET COD_ACAO=2 WHERE CODIGO=9");
+					await conn.query("UPDATE parametros SET AGENDA_FERIADO='NAO' WHERE CODIGO=1");
+					await conn.query("INSERT INTO feriados VALUES (1,'2026-11-14')");
+					const command = input({ scheduleDate: "2026-11-14T10:30" });
+					await assert.rejects(run(command), { code: "TENANT_SCHEDULE_HOLIDAY_BLOCKED" });
+					const [[schedule]] = await conn.query("SELECT CONCLUIDO FROM campanhas_clientes WHERE CODIGO=41");
+					assert.equal(schedule.CONCLUIDO, "NAO");
+					assert.equal((await conn.query("SELECT COUNT(*) AS total FROM historico_cli"))[0][0].total, 0);
+					await conn.query("UPDATE parametros SET AGENDA_FERIADO='SIM' WHERE CODIGO=1");
+					const receipt = await run(command);
+					assert.ok(receipt.successorScheduleId);
+					await conn.query("UPDATE parametros SET AGENDA_FERIADO='NAO' WHERE CODIGO=1");
+					assert.deepEqual(await run(command), receipt);
+				} finally {
+					if (saved === undefined) delete process.env.G02_ENABLED_INSTANCES;
+					else process.env.G02_ENABLED_INSTANCES = saved;
+					await conn.query("DROP TABLE feriados");
+					await conn.query("ALTER TABLE parametros DROP COLUMN AGENDA_FERIADO");
+				}
+			});
 			await t.test(
 				"concludes current, creates +4d successor, preserves observation and exact idempotent receipt",
 				async () => {

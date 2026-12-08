@@ -1,6 +1,7 @@
 import { createManualAttendance, manualAttendanceTables, parseManualAttendance, readManualAttendance } from "../tenant-database/manual-attendance";
 import { correctScheduleResult, parseResultCorrection, resultCorrectionTables } from "../tenant-database/result-correction";
 import { createSchedule, parseScheduleCreate, scheduleCreateOperation, scheduleCreateTables } from "../tenant-database/schedule-create";
+import { holidayBlockedCode, requireHolidaySchedulingAllowed, scheduleHolidayEnabled, scheduleHolidayTables } from "../tenant-database/schedule-holiday";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { Router } from "express";
 import { getTenantDatabase } from "../services/tenant-database.service";
@@ -549,6 +550,33 @@ function parseBatch(value: unknown): Batch {
 	};
 }
 
+function explicitBatchSchedule(batch: Batch): string | undefined {
+	const update = batch.statements[0];
+	if (!update) return;
+	let value: unknown;
+	if (batch.operation === "crm.campaign.generate") {
+		// The generation INSERT SELECT binds campaign, date and operator in that order.
+		value = batch.statements[1]?.params[1];
+	} else if (batch.operation === "telephony.schedule.edit" || batch.operation === "telephony.schedule.finish") {
+		if (batch.operation === "telephony.schedule.finish") {
+			// Legacy finish binds the chosen result action in the existing CAS predicate.
+			const action = /\br\.COD_ACAO\s*<=>\s*\?/i.exec(update.sql);
+			if (!action) return;
+			const actionIndex = update.sql.slice(0, action.index).split("?").length - 1;
+			if (Number(update.params[actionIndex]) !== 2) return;
+		}
+		const assignments = update.sql.split(/\bWHERE\b/i, 1)[0] ?? "";
+		const date = /\bDT_AGENDAMENTO\s*=\s*\?/i.exec(assignments);
+		if (!date && batch.operation === "telephony.schedule.edit") return;
+		if (date) {
+			const dateIndex = assignments.slice(0, date.index).split("?").length - 1;
+			value = update.params[dateIndex];
+		}
+	} else return;
+	if (typeof value !== "string") throw new TenantDatabaseError("TENANT_TRANSACTION_INVALID_REQUEST");
+	return value;
+}
+
 /** Signed server-to-server repository commands. Never accepts a user session as authorization. */
 export function createTenantTransactionsRouter(
 	database: () => Pick<TenantDatabase, "transaction"> = getTenantDatabase,
@@ -614,8 +642,9 @@ export function createTenantTransactionsRouter(
 			}
 			if (req.body?.operation === scheduleCreateOperation) {
 				const command = parseScheduleCreate(req.body);
+				const instance = req.params["instance"]!;
 				const data = await database().transaction(
-					req.params["instance"]!, scheduleCreateOperation, scheduleCreateTables,
+					instance, scheduleCreateOperation, scheduleHolidayTables(instance, scheduleCreateTables, command.scheduledAt),
 					tx => createSchedule(tx, command),
 				);
 				return res.status(201).json({ data });
@@ -667,7 +696,8 @@ export function createTenantTransactionsRouter(
 			if (req.body?.operation === "telephony.schedule.finish.v2") {
 				try {
 					const command = parseFinishV2(req.body);
-					const result = await database().transaction(req.params["instance"]!, command.operation, finishV2Tables,
+					const instance = req.params["instance"]!;
+					const result = await database().transaction(instance, command.operation, scheduleHolidayTables(instance, finishV2Tables, command.command.scheduleDate),
 						async (tx) => {
 							try { return await finishTelephonyV2(tx, command, { afterFinish: afterTelephonyFinish }); }
 							catch(error) { if(error instanceof FinishV2Error) throw new TenantDatabaseError(`TENANT_${error.code}`); throw error; }
@@ -695,10 +725,12 @@ export function createTenantTransactionsRouter(
 				return res.json({ data: result });
 			}
 			const batch = parseBatch(req.body);
+			const instance = req.params["instance"]!;
+			const scheduledAt = scheduleHolidayEnabled(instance) ? explicitBatchSchedule(batch) : undefined;
 			const result = await database().transaction(
-				req.params["instance"]!,
+				instance,
 				batch.operation,
-				batch.tables,
+				scheduleHolidayTables(instance, batch.tables, scheduledAt),
 				async (tx) => {
 					if(batch.operation === "telephony.schedule.finish") {
 						const policyTable=await tx.execute<{ENGINE:string}[]>("SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='telephony_finish_policy'");
@@ -791,6 +823,7 @@ export function createTenantTransactionsRouter(
 								"TENANT_TRANSACTION_AFFECTED_ROWS",
 							);
 					}
+					if (scheduledAt) await requireHolidaySchedulingAllowed(tx, scheduledAt);
 					if (
 						batch.operation === "crm.satisfaction.question.write" ||
 						batch.surveyQuestions
@@ -1060,6 +1093,7 @@ export function createTenantTransactionsRouter(
 									"TENANT_MANUAL_ATTENDANCE_CONFLICT",
 									"TENANT_IMPORT_OPERATION_REUSED",
 									"TENANT_TELEPHONY_FINISH_V2_REQUIRED",
+								holidayBlockedCode,
 							  ].includes(safe.code)
 							? 409
 							: 503,
