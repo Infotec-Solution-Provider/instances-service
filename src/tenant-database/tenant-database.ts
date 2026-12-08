@@ -13,6 +13,7 @@ import { physicalServer, TenantPoolRegistry } from "./pool-registry";
 import { runTenantTransaction, TenantTransaction } from "./transaction";
 import { noActionConfirmOperation, noActionOperation } from "./no-action-inactivation";
 import { scheduleCreateOperation } from "./schedule-create";
+import { erpPurchasesOperation } from "./erp-purchases-import";
 
 export class TenantDatabase {
 	private readonly admission: TenantAdmission;
@@ -160,6 +161,7 @@ export class TenantDatabase {
 					operation === noActionOperation ||
 					operation === noActionConfirmOperation ||
 					operation === "crm.customer.write" ||
+					operation === erpPurchasesOperation ||
 					operation === "telephony.schedule.finish" ||
 					operation === scheduleCreateOperation ||
 					operation === "telephony.schedule.finish.v2" ||
