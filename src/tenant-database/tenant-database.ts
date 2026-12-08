@@ -13,6 +13,7 @@ import { physicalServer, TenantPoolRegistry } from "./pool-registry";
 import { runTenantTransaction, TenantTransaction } from "./transaction";
 import { noActionConfirmOperation, noActionOperation } from "./no-action-inactivation";
 import { scheduleCreateOperation } from "./schedule-create";
+import { operationalLogOperation, operationalLogTables } from "./operational-log-retention";
 
 export class TenantDatabase {
 	private readonly admission: TenantAdmission;
@@ -67,7 +68,8 @@ export class TenantDatabase {
 			!/^[a-z][a-z0-9_.-]{0,63}$/i.test(operation) ||
 			!tables.length ||
 			tables.length > 32 ||
-			tables.some((table) => !/^[a-z][a-z0-9_]{0,63}$/i.test(table))
+			tables.some((table) => !/^[a-z][a-z0-9_]{0,63}$/i.test(table) &&
+				!(operation === operationalLogOperation && operationalLogTables.includes(table)))
 		) {
 			return Promise.reject(
 				new TenantDatabaseError("TENANT_TRANSACTION_INVALID_CONTEXT"),
@@ -151,6 +153,7 @@ export class TenantDatabase {
 				this.config,
 				callback,
 				operation.startsWith("crm.catalog-ordering.") ||
+					operation === operationalLogOperation ||
 					operation === "crm.attendance.manual" ||
 					operation === "crm.campaign.repair" ||
 					operation === "crm.proposal.change" ||

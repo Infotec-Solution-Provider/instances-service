@@ -2,6 +2,7 @@ import { Router } from "express";
 import { AdminCommand, AdminProtocolError, createAdminHandler } from "./admin-protocol";
 import { crmSettings, crmSources } from "./crm-settings";
 import { instanceSettings } from "./instance-settings";
+import { operationalLogSettings, operationalLogSource } from "./operational-log-settings";
 import { withAdminActor } from "./settings-utils";
 
 const delegatedActions = new Set(["getSettings", "getTargets", "saveSettings", "getReceipt"]);
@@ -15,7 +16,8 @@ export function createAdminRouter() {
         if (!crmSources.has(command.source ?? "") || !delegatedActions.has(command.action)) throw new AdminProtocolError(403, "Delegação CRM inválida.");
         return crmSettings(command);
       }
-      if (command.action === "listSources") return { sources: [{ id: "tenant", label: "Parâmetros técnicos do tenant", category: "Integrações", available: true }, { id: "database", label: "Conexão CRM", category: "Integrações", available: true }] };
+      if (command.action === "listSources") return { sources: [{ id: "tenant", label: "Parâmetros técnicos do tenant", category: "Integrações", available: true }, { id: "database", label: "Conexão CRM", category: "Integrações", available: true }, { id: operationalLogSource, label: "Log operacional", category: "CRM", available: true }] };
+      if (command.source === operationalLogSource) return operationalLogSettings(command);
       return instanceSettings(command);
     }));
     return handler(req, res);

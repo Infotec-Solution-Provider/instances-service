@@ -14,7 +14,7 @@ export interface AdminCommand {
 }
 export interface AdminSetting {
   key: string; label: string; description: string; category: string;
-  type: "boolean" | "number" | "string" | "enum" | "json" | "secret";
+  type: "boolean" | "number" | "string" | "enum" | "json" | "secret" | "multi-select";
   defaultValue?: Json; options?: Array<{ label: string; value: Json }>; min?: number; max?: number; step?: number;
   unit?: string; multiplier?: number; supportedScopes?: string[]; readOnly?: boolean; unavailableReason?: string;
   applyMode?: "dynamic" | "reload" | "restart" | "build"; canReset?: boolean;

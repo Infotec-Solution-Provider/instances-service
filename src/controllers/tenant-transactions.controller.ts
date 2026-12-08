@@ -2,6 +2,8 @@ import { createManualAttendance, manualAttendanceTables, parseManualAttendance, 
 import { correctScheduleResult, parseResultCorrection, resultCorrectionTables } from "../tenant-database/result-correction";
 import { createSchedule, parseScheduleCreate, scheduleCreateOperation, scheduleCreateTables } from "../tenant-database/schedule-create";
 import { holidayBlockedCode, requireHolidaySchedulingAllowed, scheduleHolidayEnabled, scheduleHolidayTables } from "../tenant-database/schedule-holiday";
+import { operationalLogOperation, operationalLogTables, parseOperationalLogCommand, runOperationalLogCommand } from "../tenant-database/operational-log-retention";
+import { operationalLogArchiveKey, withOperationalLogPolicy } from "../services/operational-log-policy.service";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { Router } from "express";
 import { getTenantDatabase } from "../services/tenant-database.service";
@@ -631,6 +633,25 @@ export function createTenantTransactionsRouter(
 			return reject(429, "TENANT_TRANSACTION_BUSY");
 		nonces.set(nonce, Number(timestamp) + windowMs);
 		try {
+			if (req.body?.operation === operationalLogOperation) {
+				const command = parseOperationalLogCommand(req.body);
+				const instance = req.params["instance"]!;
+				const write = command.action === "confirm" || command.action === "restore";
+				const access = command.action === "access";
+				const history = command.action === "history";
+				const archiveKey = operationalLogArchiveKey();
+				const data = await withOperationalLogPolicy(instance, command.actorId, write, (destination, grant) => {
+					if (!destination || (!access && !history && (!grant || !archiveKey))) {
+						if (access) return Promise.resolve({ available: false, canArchive: false, canRestore: false, oldestProtected: null });
+						throw new TenantDatabaseError("TENANT_OPERATIONAL_LOG_FORBIDDEN");
+					}
+					const tables = access ? operationalLogTables.slice(0, 1)
+						: history ? ["operadores", "_logmovimento", "crm_operational_log_archives"] : operationalLogTables;
+					return database().transaction(instance, operationalLogOperation, tables,
+						tx => runOperationalLogCommand(tx, command, grant, archiveKey, new Date(current)), destination);
+				});
+				return res.json({ data });
+			}
 			if (req.body?.operation === scheduleCreateOperation) {
 				const command = parseScheduleCreate(req.body);
 				const instance = req.params["instance"]!;
@@ -1062,6 +1083,12 @@ export function createTenantTransactionsRouter(
 							"TENANT_TRANSACTION_FAILED",
 							"UNKNOWN",
 						);
+			if (safe.code.startsWith("TENANT_OPERATIONAL_LOG_")) {
+				const status = safe.code.endsWith("_INVALID") ? 400 : safe.code.endsWith("_FORBIDDEN") ? 403
+					: safe.code.endsWith("_NOT_FOUND") ? 404 : safe.code.endsWith("_EXPIRED") ? 410
+						: safe.code.endsWith("_SCHEMA") || safe.code.endsWith("_NOT_CONFIGURED") ? 503 : 409;
+				return reject(status, safe.code, safe.outcome);
+			}
 			if (safe.code.startsWith("TENANT_SCHEDULE_CREATE_")) {
 				const status = safe.code.endsWith("_INVALID") ? 400
 					: safe.code.endsWith("_FORBIDDEN") ? 403
