@@ -160,11 +160,13 @@ export async function migrateHolidayDates(
 			return { date, code: last, status: apply ? "inserted" : "pending" };
 		});
 		if (rows.length + missing.length > maxRows) return fail("TENANT_ORDERING_TOO_LARGE");
+		let persisted = rows;
 		if (apply) {
 			await insertRows(tx, missing);
-			const persisted = new Set((await readRows(tx, true)).map(row => row.DATA));
-			if (dates.some(date => !persisted.has(date))) return fail("TENANT_HOLIDAY_VERIFY_FAILED");
+			persisted = await readRows(tx, true);
+			const confirmedDates = new Set(persisted.map(row => row.DATA));
+			if (dates.some(date => !confirmedDates.has(date))) return fail("TENANT_HOLIDAY_VERIFY_FAILED");
 		}
-		return { receipt, calendar: [...new Set(rows.map(row => row.DATA).filter(isHolidayDate))].sort() };
+		return { receipt, calendar: [...new Set(persisted.map(row => row.DATA).filter(isHolidayDate))].sort() };
 	}, destination);
 }
