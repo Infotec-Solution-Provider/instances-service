@@ -47,15 +47,20 @@ for (const port of require("./isolated-mysql-ports.cjs")("TENANT_MYSQL_PORTS", [
 				const sourceTable = schemas.whatsapp + ".chat_auto_finish_closed_dates";
 				await admin.query("CREATE TABLE " + sourceTable + " (instance VARCHAR(191), date DATE, PRIMARY KEY (instance,date)) ENGINE=InnoDB DEFAULT CHARSET=latin1");
 				await admin.query("INSERT INTO " + sourceTable + " VALUES ('alpha','2027-01-01'),('alpha','2027-11-20'),('beta','2027-12-02')");
+				const runtimeTable = schemas.whatsapp + ".wpp_runtime_chat_auto_finish_closed_dates";
+				await admin.query("CREATE TABLE " + runtimeTable + " LIKE " + sourceTable);
+				await admin.query("INSERT INTO " + runtimeTable + " VALUES ('alpha','2027-11-20'),('alpha','2027-12-24')");
 				await admin.query("INSERT INTO " + schemas.alpha + ".feriados VALUES (1,'2027-01-01','Ano Novo'),(2,'2027-01-01','Histórico'),(3,NULL,NULL)");
 				await writeFile(manifest, JSON.stringify({
 					environment: "homolog", instancesDatabase: identity(schemas.registry),
 					tenants: [{ instance: "alpha", destination: identity(schemas.alpha), rollbackSource: 0,
-						sources: [{ kind: "central", database: identity(schemas.whatsapp), urlEnv: "G02_TEST_WHATSAPP_URL" }] }],
+						sources: ["central", "runtime"].map(kind => ({ kind, database: identity(schemas.whatsapp), urlEnv: "G02_TEST_WHATSAPP_URL" })) }],
 				}));
-				assert.deepEqual((await cli("--check")).receipt.map(row => row.status), ["existing", "pending"]);
-				assert.deepEqual((await cli("--apply")).receipt.map(row => row.status), ["existing", "inserted"]);
-				assert.deepEqual((await cli("--apply")).receipt.map(row => row.status), ["existing", "existing"]);
+				assert.deepEqual((await cli("--check")).receipt.map(row => row.status), ["existing", "pending", "pending"]);
+				const applied = await cli("--apply");
+				assert.equal(applied.crmDates, 3);
+				assert.deepEqual(applied.receipt.map(row => row.status), ["existing", "inserted", "inserted"]);
+				assert.deepEqual((await cli("--apply")).receipt.map(row => row.status), ["existing", "existing", "existing"]);
 
 				process.env.G02_ENABLED_INSTANCES = "alpha,beta";
 				const create = fields => writeHoliday(tenantDb, "alpha", { action: "holiday-create", fields });
@@ -68,10 +73,11 @@ for (const port of require("./isolated-mysql-ports.cjs")("TENANT_MYSQL_PORTS", [
 				assert.equal((await writeHoliday(tenantDb, "beta", { action: "holiday-create", fields: holiday("2027-01-01") })).CODIGO, 1);
 				await writeHoliday(tenantDb, "alpha", { action: "holiday-delete", id: 2, expected: holiday("2027-01-01", "Histórico") });
 				await writeHoliday(tenantDb, "alpha", { action: "holiday-delete", id: 4, expected: holiday("2027-11-20", "Dia de fechamento") });
-				assert.equal((await cli("--restore-legacy")).projected, 3);
+				assert.equal((await cli("--restore-legacy")).projected, 4);
 				const [days] = await admin.query("SELECT instance,CAST(date AS CHAR) AS day FROM " + sourceTable + " ORDER BY instance,date");
 				assert.deepEqual(days.map(row => [row.instance, row.day]),
-					[["alpha", "2027-01-01"], ["alpha", "2027-06-24"], ["alpha", "2028-06-24"], ["beta", "2027-12-02"]]);
+					[["alpha", "2027-01-01"], ["alpha", "2027-06-24"], ["alpha", "2027-12-24"],
+						["alpha", "2028-06-24"], ["beta", "2027-12-02"]]);
 			} finally {
 				if (oldEnabled === undefined) delete process.env.G02_ENABLED_INSTANCES;
 				else process.env.G02_ENABLED_INSTANCES = oldEnabled;
