@@ -49,17 +49,25 @@ for (const port of require("./isolated-mysql-ports.cjs")("TENANT_MYSQL_PORTS", [
 				await admin.query("INSERT INTO " + sourceTable + " VALUES ('alpha','2027-01-01'),('alpha','2027-11-20'),('beta','2027-12-02')");
 				const runtimeTable = schemas.whatsapp + ".wpp_runtime_chat_auto_finish_closed_dates";
 				await admin.query("CREATE TABLE " + runtimeTable + " LIKE " + sourceTable);
-				await admin.query("INSERT INTO " + runtimeTable + " VALUES ('alpha','2027-11-20'),('alpha','2027-12-24')");
+				await admin.query("ALTER TABLE " + runtimeTable + " ADD COLUMN `name` VARCHAR(60) NULL");
+				await admin.query("INSERT INTO " + runtimeTable + " VALUES " +
+					"('alpha','2027-01-01','Nome alternativo'),('alpha','2027-11-20','Consciência Negra')," +
+					"('alpha','2027-12-24',NULL),('beta','2027-12-02','Outra empresa')");
 				await admin.query("INSERT INTO " + schemas.alpha + ".feriados VALUES (1,'2027-01-01','Ano Novo'),(2,'2027-01-01','Histórico'),(3,NULL,NULL)");
-				await writeFile(manifest, JSON.stringify({
+				const manifestData = {
 					environment: "homolog", instancesDatabase: identity(schemas.registry),
 					tenants: [{ instance: "alpha", destination: identity(schemas.alpha), rollbackSource: 0,
 						sources: ["central", "runtime"].map(kind => ({ kind, database: identity(schemas.whatsapp), urlEnv: "G02_TEST_WHATSAPP_URL" })) }],
-				}));
+				};
+				await writeFile(manifest, JSON.stringify(manifestData));
 				assert.deepEqual((await cli("--check")).receipt.map(row => row.status), ["existing", "pending", "pending"]);
 				const applied = await cli("--apply");
 				assert.equal(applied.crmDates, 3);
 				assert.deepEqual(applied.receipt.map(row => row.status), ["existing", "inserted", "inserted"]);
+				const [afterImport] = await admin.query("SELECT CODIGO,DESCRICAO FROM " + schemas.alpha + ".feriados ORDER BY CODIGO");
+				assert.deepEqual(afterImport.map(row => [row.CODIGO, row.DESCRICAO]), [
+					[1, "Ano Novo"], [2, "Histórico"], [3, null], [4, "Consciência Negra"], [5, "Dia de fechamento"],
+				]);
 				assert.deepEqual((await cli("--apply")).receipt.map(row => row.status), ["existing", "existing", "existing"]);
 
 				process.env.G02_ENABLED_INSTANCES = "alpha,beta";
@@ -72,12 +80,27 @@ for (const port of require("./isolated-mysql-ports.cjs")("TENANT_MYSQL_PORTS", [
 				assert.equal(concurrent.filter(result => result.status === "fulfilled").length, 1);
 				assert.equal((await writeHoliday(tenantDb, "beta", { action: "holiday-create", fields: holiday("2027-01-01") })).CODIGO, 1);
 				await writeHoliday(tenantDb, "alpha", { action: "holiday-delete", id: 2, expected: holiday("2027-01-01", "Histórico") });
-				await writeHoliday(tenantDb, "alpha", { action: "holiday-delete", id: 4, expected: holiday("2027-11-20", "Dia de fechamento") });
+				await writeHoliday(tenantDb, "alpha", { action: "holiday-delete", id: 4, expected: holiday("2027-11-20", "Consciência Negra") });
 				assert.equal((await cli("--restore-legacy")).projected, 4);
 				const [days] = await admin.query("SELECT instance,CAST(date AS CHAR) AS day FROM " + sourceTable + " ORDER BY instance,date");
 				assert.deepEqual(days.map(row => [row.instance, row.day]),
 					[["alpha", "2027-01-01"], ["alpha", "2027-06-24"], ["alpha", "2027-12-24"],
 						["alpha", "2028-06-24"], ["beta", "2027-12-02"]]);
+
+				await writeHoliday(tenantDb, "alpha", {
+					action: "holiday-patch", id: 1, expected: holiday("2027-01-01", "Ano Novo"),
+					fields: { DESCRICAO: "Ano Novo revisado" },
+				});
+				await admin.query("UPDATE " + runtimeTable + " SET `name`='Véspera anterior' WHERE instance='alpha' AND date='2027-12-24'");
+				manifestData.tenants[0].rollbackSource = 1;
+				await writeFile(manifest, JSON.stringify(manifestData));
+				assert.equal((await cli("--restore-legacy")).projected, 4);
+				const [namedDays] = await admin.query("SELECT instance,CAST(date AS CHAR) AS day,`name` FROM " + runtimeTable + " ORDER BY instance,date");
+				assert.deepEqual(namedDays.map(row => [row.instance, row.day, row.name]), [
+					["alpha", "2027-01-01", "Ano Novo revisado"], ["alpha", "2027-06-24", "Feriado São João"],
+					["alpha", "2027-12-24", "Véspera anterior"], ["alpha", "2028-06-24", "Feriado São João"],
+					["beta", "2027-12-02", "Outra empresa"],
+				]);
 			} finally {
 				if (oldEnabled === undefined) delete process.env.G02_ENABLED_INSTANCES;
 				else process.env.G02_ENABLED_INSTANCES = oldEnabled;

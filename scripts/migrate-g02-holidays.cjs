@@ -46,38 +46,51 @@ async function withSource(source, work) {
   const connection = await mysql.createConnection(serverUrl(source.urlEnv, db));
   try {
     const [rows] = await connection.execute(
-      "SELECT DATABASE() AS currentDatabase, ENGINE AS engine FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?",
-      [table],
+      "SELECT DATABASE() AS currentDatabase, ENGINE AS engine, " +
+      "EXISTS(SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND COLUMN_NAME='name') AS hasName " +
+      "FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?",
+      [table, table],
     );
     if (rows[0]?.currentDatabase !== db.database || rows[0]?.engine !== "InnoDB") {
       throw new Error("WHATSAPP_CALENDAR_SCHEMA_UNAVAILABLE");
     }
-    return await work(connection, table);
+    return await work(connection, table, Number(rows[0].hasName) === 1);
   } finally {
     await connection.end();
   }
 }
 
-async function readSourceDates(connection, table, instance) {
+async function readSourceDates(connection, table, instance, hasName, locking = false) {
+  const selection = hasName ? "`name` AS name" : "NULL AS name";
   const [rows] = await connection.execute(
-    "SELECT CAST(date AS CHAR) AS day FROM " + table + " WHERE instance=? ORDER BY date LIMIT " + (maxDates + 1), [instance],
+    "SELECT CAST(date AS CHAR) AS day," + selection + " FROM " + table +
+    " WHERE instance=? ORDER BY date LIMIT " + (maxDates + 1) + (locking ? " FOR UPDATE" : ""), [instance],
   );
   if (rows.length > maxDates || rows.some(row => !isHolidayDate(row.day))) throw new Error("INVALID_WHATSAPP_CALENDAR_DATES");
-  return rows.map(row => row.day);
+  if (rows.some(row => row.name !== null && typeof row.name !== "string")) throw new Error("INVALID_WHATSAPP_CALENDAR_NAMES");
+  return rows.map(row => ({ date: row.day, name: row.name }));
 }
 
-async function restoreLegacy(source, instance, calendar) {
-  return withSource(source, async (connection, table) => {
+async function restoreLegacy(source, instance, calendar, calendarNames) {
+  return withSource(source, async (connection, table, hasName) => {
     await connection.beginTransaction();
     try {
+      const existing = hasName ? await readSourceDates(connection, table, instance, true, true) : [];
+      const legacyNames = new Map(existing.map(row => [row.date, row.name]));
+      const desired = calendar.map(date => ({
+        date,
+        name: hasName ? calendarNames.get(date) ?? legacyNames.get(date) ?? null : null,
+      }));
+      const columns = hasName ? "(instance,date,`name`)" : "(instance,date)";
+      const placeholders = hasName ? "(?,?,?)" : "(?,?)";
       await connection.execute("DELETE FROM " + table + " WHERE instance=?", [instance]);
-      for (let start = 0; start < calendar.length; start += 500) {
-        const batch = calendar.slice(start, start + 500);
-        await connection.execute("INSERT INTO " + table + " (instance,date) VALUES " + batch.map(() => "(?,?)").join(","),
-          batch.flatMap(day => [instance, day]));
+      for (let start = 0; start < desired.length; start += 500) {
+        const batch = desired.slice(start, start + 500);
+        await connection.execute("INSERT INTO " + table + " " + columns + " VALUES " + batch.map(() => placeholders).join(","),
+          batch.flatMap(({ date, name }) => hasName ? [instance, date, name] : [instance, date]));
       }
-      const projected = await readSourceDates(connection, table, instance);
-      if (JSON.stringify(projected) !== JSON.stringify(calendar)) throw new Error("LEGACY_PROJECTION_VERIFY_FAILED");
+      const projected = await readSourceDates(connection, table, instance, hasName);
+      if (JSON.stringify(projected) !== JSON.stringify(desired)) throw new Error("LEGACY_PROJECTION_VERIFY_FAILED");
       await connection.commit();
       return { projected: projected.length };
     } catch (error) {
@@ -117,20 +130,19 @@ async function main() {
     const dates = [];
     const connections = [];
     for (const source of sources) {
-      const sourceDates = await withSource(source, (db, table) => readSourceDates(db, table, instance));
+      const sourceDates = await withSource(source, (db, table, hasName) => readSourceDates(db, table, instance, hasName));
       dates.push(...sourceDates);
       connections.push({ kind: source.kind, database: source.database, dates: sourceDates.length });
     }
-    const distinct = [...new Set(dates)];
-    const result = await migrateHolidayDates(database, instance, destination, distinct, false);
-    ready.push({ tenant, connections, distinct, result });
+    const result = await migrateHolidayDates(database, instance, destination, dates, false);
+    ready.push({ tenant, connections, dates, result });
   }
-  for (const { tenant, connections, distinct, result } of ready) {
+  for (const { tenant, connections, dates, result } of ready) {
     const { instance, destination } = tenant;
-    const outcome = mode === "--apply" ? await migrateHolidayDates(database, instance, destination, distinct, true)
-      : mode === "--restore-legacy" ? await restoreLegacy(tenant.sources[tenant.rollbackSource], instance, result.calendar)
+    const outcome = mode === "--apply" ? await migrateHolidayDates(database, instance, destination, dates, true)
+      : mode === "--restore-legacy" ? await restoreLegacy(tenant.sources[tenant.rollbackSource], instance, result.calendar, result.calendarNames)
         : result;
-    const { calendar, ...receipt } = outcome;
+    const { calendar, calendarNames, ...receipt } = outcome;
     console.log(JSON.stringify({ environment: manifest.environment, mode, instance, destination, sources: connections,
       ...(calendar ? { crmDates: calendar.length } : {}), ...receipt }));
   }

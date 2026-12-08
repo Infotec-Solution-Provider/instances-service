@@ -4,6 +4,7 @@ import { TenantDatabaseError } from "../tenant-database/error";
 
 type Holiday = { CODIGO: number; DATA: string | null; DESCRICAO: string | null };
 type HolidayFields = Partial<Omit<Holiday, "CODIGO">>;
+type HolidayMigrationDate = string | { date: string; name?: string | null };
 type Destination = NonNullable<Parameters<TenantDatabase["transaction"]>[4]>;
 const maxRows = 20_000;
 const maxCode = 2_147_483_647;
@@ -17,6 +18,10 @@ export function isHolidayDate(value: unknown): value is string {
 	if (typeof value !== "string" || !/^[1-9]\d{3}-\d{2}-\d{2}$/.test(value)) return false;
 	const date = new Date(value + "T00:00:00.000Z");
 	return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
+function isValidHolidayName(name: string): boolean {
+	return name.length > 0 && name.length <= 60 && !/[^\u0020-\u007e\u00a0-\u00ff]/.test(name);
 }
 
 function object(input: unknown, allowed: string[]): Record<string, unknown> {
@@ -41,7 +46,7 @@ function fields(input: unknown, complete: boolean, original = false): HolidayFie
 		else {
 			if (typeof description !== "string") return fail();
 			const text = original ? description : description.trim();
-			if (text.length > 60 || (!original && (!text.length || /[^\u0020-\u007e\u00a0-\u00ff]/.test(text)))) return fail();
+			if (original ? text.length > 60 : !isValidHolidayName(text)) return fail();
 			parsed.DESCRICAO = text;
 		}
 	}
@@ -132,9 +137,20 @@ export async function writeHoliday(database: Pick<TenantDatabase, "transaction">
 
 /** Import a frozen snapshot after the operator verifies the physical database mapping. */
 export async function migrateHolidayDates(
-	database: Pick<TenantDatabase, "transaction">, tenant: string, destination: Destination, dates: string[], apply: boolean,
+	database: Pick<TenantDatabase, "transaction">, tenant: string, destination: Destination,
+	dates: readonly HolidayMigrationDate[], apply: boolean,
 ) {
-	if (dates.length > maxRows || dates.some(date => !isHolidayDate(date))) return fail();
+	const requested = new Map<string, string | null>();
+	for (const entry of dates) {
+		const date = typeof entry === "string" ? entry : entry?.date;
+		const rawName = typeof entry === "string" ? null : entry?.name;
+		if (!isHolidayDate(date) || (rawName != null && typeof rawName !== "string")) return fail();
+		const name = rawName?.trim() || null;
+		if (name && !isValidHolidayName(name)) return fail("TENANT_HOLIDAY_NAME_UNSUPPORTED");
+		// For duplicate dates, keep the first specific name in manifest order.
+		if (!requested.get(date)) requested.set(date, name === closureDescription ? null : name);
+		if (requested.size > maxRows) return fail("TENANT_ORDERING_TOO_LARGE");
+	}
 	return database.transaction(tenant, "crm.catalog-ordering.holiday.import", ["feriados"], async tx => {
 		const columns = await tx.execute<{ COLUMN_NAME: string; DATA_TYPE: string; CHARACTER_MAXIMUM_LENGTH: number | null; COLUMN_KEY: string; EXTRA: string }[]>(
 			"SELECT COLUMN_NAME, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH, COLUMN_KEY, EXTRA FROM information_schema.COLUMNS " +
@@ -142,9 +158,10 @@ export async function migrateHolidayDates(
 		);
 		const code = columns.find(column => column.COLUMN_NAME === "CODIGO");
 		const name = columns.find(column => column.COLUMN_NAME === "DESCRICAO");
+		const nameLength = Number(name?.CHARACTER_MAXIMUM_LENGTH);
 		if (code?.DATA_TYPE !== "int" || code.COLUMN_KEY !== "PRI" || code.EXTRA.includes("auto_increment") ||
 			columns.filter(column => column.COLUMN_KEY === "PRI").length !== 1 ||
-			name?.DATA_TYPE !== "varchar" || Number(name.CHARACTER_MAXIMUM_LENGTH) < closureDescription.length ||
+			name?.DATA_TYPE !== "varchar" || !Number.isInteger(nameLength) || nameLength < closureDescription.length ||
 			!columns.some(column => column.COLUMN_NAME === "DATA" && column.DATA_TYPE === "date"))
 			return fail("TENANT_ORDERING_SCHEMA_UNAVAILABLE");
 
@@ -152,11 +169,13 @@ export async function migrateHolidayDates(
 		const byDate = new Map(rows.map(row => [row.DATA, row.CODIGO]));
 		const missing: Holiday[] = [];
 		let last = rows.at(-1)?.CODIGO;
-		const receipt = [...new Set(dates)].sort().map(date => {
+		const receipt = [...requested.keys()].sort().map(date => {
 			const existing = byDate.get(date);
 			if (existing !== undefined) return { date, code: existing, status: "existing" };
+			const description = requested.get(date) ?? closureDescription;
+			if (description.length > nameLength) return fail("TENANT_ORDERING_SCHEMA_UNAVAILABLE");
 			last = nextCode(last);
-			missing.push({ CODIGO: last, DATA: date, DESCRICAO: closureDescription });
+			missing.push({ CODIGO: last, DATA: date, DESCRICAO: description });
 			return { date, code: last, status: apply ? "inserted" : "pending" };
 		});
 		if (rows.length + missing.length > maxRows) return fail("TENANT_ORDERING_TOO_LARGE");
@@ -164,9 +183,19 @@ export async function migrateHolidayDates(
 		if (apply) {
 			await insertRows(tx, missing);
 			persisted = await readRows(tx, true);
-			const confirmedDates = new Set(persisted.map(row => row.DATA));
-			if (dates.some(date => !confirmedDates.has(date))) return fail("TENANT_HOLIDAY_VERIFY_FAILED");
+			const expected = [...rows, ...missing];
+			const byCode = new Map(persisted.map(row => [row.CODIGO, row]));
+			if (persisted.length !== expected.length || expected.some(row => {
+				const confirmed = byCode.get(row.CODIGO);
+				return confirmed?.DATA !== row.DATA || confirmed?.DESCRICAO !== row.DESCRICAO;
+			})) return fail("TENANT_HOLIDAY_VERIFY_FAILED");
 		}
-		return { receipt, calendar: [...new Set(persisted.map(row => row.DATA).filter(isHolidayDate))].sort() };
+		const calendarNames = new Map<string, string | null>();
+		for (const row of persisted) {
+			if (!isHolidayDate(row.DATA) || calendarNames.get(row.DATA)) continue;
+			const name = row.DESCRICAO?.trim() ?? "";
+			calendarNames.set(row.DATA, name !== closureDescription && isValidHolidayName(name) ? name : null);
+		}
+		return { receipt, calendar: [...calendarNames.keys()].sort(), calendarNames };
 	}, destination);
 }
