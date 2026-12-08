@@ -35,8 +35,13 @@ export function operationalLogOperatorId(value: unknown): value is number {
 	return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 2147483647;
 }
 
-export function operationalLogDestinationAllowed(destination: PolicyDestination) {
-	return process.env["ADMIN_ENVIRONMENT"] !== "homolog" || destination.database.startsWith("homolog-");
+export function operationalLogDestinationAllowed(tenant: string, destination: PolicyDestination, env = process.env) {
+	if (env["ADMIN_ENVIRONMENT"] === "production") return true;
+	if (env["ADMIN_ENVIRONMENT"] !== "homolog") return false;
+	return destination.database.startsWith("homolog-") ||
+		(env["CRM_OPERATIONAL_LOG_ALLOW_SHARED_INFOTEC_HOMOLOG"] === "true" &&
+			tenant === "infotec" && destination.host === "127.0.0.1" &&
+			destination.port === 3306 && destination.database === "crm-sgr-infotec-prod");
 }
 
 export function operationalLogTimeZone(value: string) {
@@ -78,7 +83,7 @@ export async function withOperationalLogPolicy<T>(
 	if (!db) return use(null, null);
 	const run = async (client: Pick<Prisma.TransactionClient, "$queryRaw">) => {
 		const policy = await readOperationalLogPolicy(client, tenant, write ? "share" : undefined);
-		if (!policy || !operationalLogDestinationAllowed(policy)) return use(null, null);
+		if (!policy || !operationalLogDestinationAllowed(tenant, policy)) return use(null, null);
 		const actor = policy.operators.find(operator => operator.id === actorId);
 		const grant = actor ? { timeZone: policy.timeZone, operatorLogin: actor.login } : null;
 		return use(policy, grant);

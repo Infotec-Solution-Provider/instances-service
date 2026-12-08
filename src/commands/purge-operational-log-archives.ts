@@ -13,7 +13,7 @@ async function purge(tenant: string) {
 	for (let batch = 0; batch < 100; batch++) {
 		const count = await db.$transaction(async tx => {
 			const policy = await readOperationalLogPolicy(tx, tenant, "share");
-			if (!policy || !operationalLogDestinationAllowed(policy)) throw new Error("O tenant não tem uma política de arquivo.");
+			if (!policy || !operationalLogDestinationAllowed(tenant, policy)) throw new Error("O tenant não tem uma política de arquivo disponível para este destino.");
 			return getTenantDatabase().transaction(
 				tenant, "crm.operational-log.purge", [archiveTable], purgeExpiredOperationalLogPayloads, policy,
 			);

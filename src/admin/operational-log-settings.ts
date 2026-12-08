@@ -34,7 +34,7 @@ async function readCrmOptions(name: string, policy: OperationalLogPolicy | null)
   if (!server || server.instanceName !== name) return null;
   const { host, port, database } = server;
   const destination = { host, port, database };
-  if (!operationalLogDestinationAllowed(destination) || (policy && !sameDestination(policy, destination))) return null;
+  if (!operationalLogDestinationAllowed(name, destination) || (policy && !sameDestination(policy, destination))) return null;
   const operators = await getTenantDatabase().transaction(
     name, "admin.operational-log", ["operadores", archiveTable],
     tx => tx.execute<OperatorOption[]>(

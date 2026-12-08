@@ -1,5 +1,6 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
+const { operationalLogDestinationAllowed } = require("../dist/services/operational-log-policy.service");
 const {
 	operationalLogOperation, parseOperationalLogCommand, runOperationalLogCommand,
 } = require("../dist/tenant-database/operational-log-retention");
@@ -51,4 +52,23 @@ test("supervisor is stored as active ADMIN and every write rechecks the role", a
 			operationId: "938adc3a-ded4-4dc6-899a-562beb92ed88",
 		}), grant, key, now), { code: "TENANT_OPERATIONAL_LOG_FORBIDDEN" });
 	}
+});
+
+test("the Infotec shared database is an explicit exception for one exact homolog destination", () => {
+	const homolog = { ADMIN_ENVIRONMENT: "homolog" };
+	const optedIn = { ...homolog, CRM_OPERATIONAL_LOG_ALLOW_SHARED_INFOTEC_HOMOLOG: "true" };
+	const shared = { host: "127.0.0.1", port: 3306, database: "crm-sgr-infotec-prod" };
+	assert.equal(operationalLogDestinationAllowed("infotec", shared, homolog), false);
+	assert.equal(operationalLogDestinationAllowed("infotec", shared, { ...optedIn, CRM_OPERATIONAL_LOG_ALLOW_SHARED_INFOTEC_HOMOLOG: "false" }), false);
+	assert.equal(operationalLogDestinationAllowed("infotec", shared, optedIn), true);
+	assert.equal(operationalLogDestinationAllowed("suprimaxxi", shared, optedIn), false);
+	assert.equal(operationalLogDestinationAllowed("Infotec", shared, optedIn), false);
+	assert.equal(operationalLogDestinationAllowed("infotec", shared, { CRM_OPERATIONAL_LOG_ALLOW_SHARED_INFOTEC_HOMOLOG: "true" }), false);
+	for (const destination of [
+		{ ...shared, database: "crm-sgr-another-prod" },
+		{ ...shared, host: "localhost" },
+		{ ...shared, port: 3307 },
+	]) assert.equal(operationalLogDestinationAllowed("infotec", destination, optedIn), false);
+	assert.equal(operationalLogDestinationAllowed("suprimaxxi", { ...shared, database: "homolog-crm-suprimaxxi" }, homolog), true);
+	assert.equal(operationalLogDestinationAllowed("infotec", shared, { ADMIN_ENVIRONMENT: "production" }), true);
 });
