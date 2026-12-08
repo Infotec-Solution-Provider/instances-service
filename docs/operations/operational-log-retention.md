@@ -1,6 +1,6 @@
 # Retenção do histórico de alterações
 
-O Histórico de alterações oferece a trilha de exclusões aos administradores da empresa. No painel Admin da Infotec, selecione o ambiente, o tenant e **Log operacional → Usuários autorizados no log operacional**. O parâmetro `CRM_OPERATIONAL_LOG_ALLOWED_USER_IDS` define quais administradores ativos podem arquivar, excluir com auditoria e recuperar registros. A configuração vale assim que a alteração é confirmada. Deselecionar todos os usuários revoga essas ações para o tenant.
+O Histórico de alterações oferece a trilha de exclusões aos supervisores da empresa. O CRM armazena esse perfil em `operadores.NIVEL='ADMIN'`. No painel Admin da Infotec, selecione o ambiente, o tenant e **Log operacional → Usuários autorizados no log operacional**. O parâmetro `CRM_OPERATIONAL_LOG_ALLOWED_USER_IDS` define quais supervisores ativos podem arquivar, excluir com auditoria e recuperar registros. A configuração vale assim que a alteração é confirmada. Deselecionar todos os usuários revoga essas ações para o tenant.
 
 ## Implantação
 
@@ -11,6 +11,12 @@ O Histórico de alterações oferece a trilha de exclusões aos administradores 
 5. Em Customers, configure `CRM_OPERATIONAL_LOG_TRUSTED_PROXIES` com os IPs exatos dos proxies confiáveis, separados por vírgula, se houver encaminhamento. Confirme que o proxy imediatamente anterior acrescenta à direita o endereço de sua conexão de entrada e que clientes externos não atingem diretamente a porta interna. O serviço percorre a cadeia da direita para a esquerda até o primeiro endereço não confiável e ignora cabeçalhos de conexões diretas. Confirme o IP auditado em um teste pelo proxy efetivo antes de conceder acesso.
 6. Conceda pelo painel Admin somente aos operadores autorizados depois do aceite. A primeira concessão fixa host, porta, banco e fuso, usando o destino do catálogo de Instances e o fuso `CRM_OPERATIONAL_LOG_TIME_ZONE` (padrão `America/Sao_Paulo`). A concessão vincula código e login do operador. Para autorizar um novo login que reutilize um código, remova a seleção anterior, confirme a mudança, recarregue e selecione novamente o usuário. A linha da política permanece com a lista vazia para identificar o destino da auditoria e da limpeza.
 7. Programe a execução privativa diária de `node dist/commands/purge-operational-log-archives.js <tenant>` com as mesmas credenciais e configuração de Instances. Capture o código de saída e o recibo sem dados de clientes. Se `mayHaveMore` for verdadeiro, repita a execução e registre a contagem. Use alerta para falhas recorrentes. O comando limpa apenas os conteúdos vencidos do destino registrado e mantém os comprovantes e `_logmovimento`.
+
+## Seleção de todos os supervisores em homologação
+
+- Use `node scripts/enable-g27-homolog-supervisors.cjs <tenant>` para simular a concessão aos supervisores ativos localizados no CRM do tenant. Passe pela entrada padrão um token de acesso do CRM de homologação de um supervisor Infotec autorizado no painel Admin. O utilitário usa a origem oficial `https://homolog.infotecrs.inf.br`. Para ensaios em loopback, defina `G27_HOMOLOG_ADMIN_ORIGIN`.
+- Após o aceite do tenant, execute o mesmo comando com `--apply` para preservar seleções existentes e acrescentar os supervisores elegíveis. O parâmetro passa pelo painel Admin, gera um recibo e é relido após a confirmação. Registre o identificador da operação. O comando atende um tenant por execução.
+- Revise as seleções indisponíveis pelo painel. Um operador inativo, que perdeu o perfil Supervisor ou cujo código passou a identificar outro login permanece sujeito à validação do CRM. Para autorizar um login novo que reutilize o mesmo código, remova e confirme o acesso anterior antes de incluir o novo usuário.
 
 ## Operação
 

@@ -61,7 +61,7 @@ function view(command: AdminCommand, policy: OperationalLogPolicy | null, crm: C
     key: settingKey,
     label: "Usuários autorizados no log operacional",
     category: "Histórico de alterações",
-    description: "Administradores ativos do tenant que podem arquivar, excluir e recuperar registros do log.",
+    description: "Supervisores ativos do tenant que podem arquivar, excluir e recuperar registros do log.",
     type: "multi-select", defaultValue: [], options, canReset: true, applyMode: "dynamic",
   };
   return snapshot(command, {
@@ -106,7 +106,7 @@ export async function operationalLogSettings(command: AdminCommand): Promise<unk
         const existing = existingUsers.get(id);
         if (existing) return existing;
         const operator = availableUsers.get(id);
-        if (!operator) throw new AdminProtocolError(400, "Selecione apenas administradores ativos deste tenant.");
+        if (!operator) throw new AdminProtocolError(400, "Selecione apenas supervisores ativos deste tenant.");
         return { id: operator.id, login: operator.login };
       });
       let updated = policy ? { ...policy, operators } : null;

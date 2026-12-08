@@ -37,3 +37,18 @@ test("permission follows the enabled account login and the tenant's civil day", 
 	await assert.rejects(runOperationalLogCommand(admin, command("preview", { from: "2026-04-01", to: "2026-04-30" }), null, key, now),
 		{ code: "TENANT_OPERATIONAL_LOG_FORBIDDEN" });
 });
+
+test("supervisor is stored as active ADMIN and every write rechecks the role", async () => {
+	for (const actor of [
+		{ active: "NAO", role: "ADMIN", login: "adm" },
+		{ active: "SIM", role: "AMBOS", login: "adm" },
+		{ active: "SIM", role: "SUPERVISOR", login: "adm" },
+	]) {
+		const tx = { ...admin, async execute() { return [actor]; } };
+		await assert.rejects(runOperationalLogCommand(tx, command("access"), grant, key, now),
+			{ code: "TENANT_OPERATIONAL_LOG_FORBIDDEN" });
+		await assert.rejects(runOperationalLogCommand(tx, command("restore", {
+			operationId: "938adc3a-ded4-4dc6-899a-562beb92ed88",
+		}), grant, key, now), { code: "TENANT_OPERATIONAL_LOG_FORBIDDEN" });
+	}
+});
