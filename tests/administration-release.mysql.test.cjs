@@ -48,7 +48,7 @@ test(
 		CREATE TABLE fidelizacoes (
 			CODIGO INT PRIMARY KEY,CLIENTE INT,OPERADOR_CRIACAO INT,CC_CODIGO INT,QTDE_FIDELIZAR INT,INDEX (CLIENTE)
 		) ENGINE=InnoDB;
-		INSERT INTO operadores VALUES (7,'Admin','SIM','ADMIN',1),(8,'Operator','SIM','ATIVO',1),(9,'Admin 2','SIM','ADMIN',1);
+		INSERT INTO operadores VALUES (0,'Agenda publica','NAO','ATIVO',1),(7,'Admin','SIM','ADMIN',1),(8,'Operator','SIM','ATIVO',1),(9,'Admin 2','SIM','ADMIN',1);
 		INSERT INTO clientes VALUES
 			(11,'Cliente A',8,50,1),(12,'Cliente B',8,51,2),(13,'Cliente C',8,50,1),
 			(14,'Sem fidelização',8,50,1),(15,'Sem agenda pendente',8,50,1),(16,'Saldo zerado',8,50,1);

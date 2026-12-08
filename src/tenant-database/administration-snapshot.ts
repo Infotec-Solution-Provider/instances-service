@@ -135,8 +135,8 @@ export async function readSnapshot(
   read: Read,
   tenant: string,
   customerIds: number[],
-  source: number,
-  destination: number,
+  source: number | null,
+  destination: number | null,
   lock = false,
 ): Promise<Snapshot> {
   const requirements = Object.fromEntries(
@@ -193,7 +193,7 @@ export async function readSnapshot(
     `CLIENTE IN (${slots})`,
     customerIds,
   );
-  const operators = await select(
+  const operators = source === null || destination === null ? [] : await select(
     "operadores",
     "CODIGO IN (?,?)",
     [source, destination].sort((a, b) => a - b),

@@ -25,8 +25,8 @@ export async function readRelease(
 		tx.execute,
 		tx.tenant,
 		customerIds,
-		0,
-		0,
+		null,
+		null,
 		lock,
 	);
 	if (
