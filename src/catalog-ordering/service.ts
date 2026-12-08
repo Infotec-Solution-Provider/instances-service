@@ -8,6 +8,7 @@ import { CrmUnitsService } from "../crm-units/service";
 import { writePhoneArea } from "./phone-areas";
 import { associateDddCities } from "./ddd-coverage";
 import { writeHoliday } from "./holidays";
+import { setPhoneDigitRule } from "./phone-digit-rules";
 
 type Row = Record<string, string | number | null>;
 type Kind = "campaigns" | "segments" | "states" | "cities";
@@ -250,6 +251,9 @@ export class CatalogOrderingService {
 		if (input && typeof input === "object" && "action" in input &&
 			(input.action === "holiday-create" || input.action === "holiday-patch" || input.action === "holiday-delete"))
 			return writeHoliday(this.database, tenant, input);
+		if (input && typeof input === "object" && "action" in input &&
+			input.action === "phone-digit-rule-set")
+			return setPhoneDigitRule(this.database, tenant, input);
 		if (input && typeof input === "object" && "action" in input &&
 			typeof input.action === "string" && input.action.startsWith("localities-"))
 			return new LocalityOrderingService(this.database).execute(tenant, input as Record<string, unknown>);
