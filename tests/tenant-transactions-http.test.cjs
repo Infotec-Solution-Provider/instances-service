@@ -41,8 +41,11 @@ async function fixture(t, options = {}) {
 			if (options.expectedDestination) assert.deepEqual(expectedDestination, options.expectedDestination);
 			if (options.error) throw options.error;
 			return callback({
+				tenant: instance,
 				async execute(sql, params) {
 					queries.push({ sql, params });
+					if (sql.startsWith("SELECT AGENDA_FERIADO FROM parametros")) return [{ AGENDA_FERIADO: options.agendaFeriado }];
+					if (sql.startsWith("SELECT CODIGO FROM feriados")) return params[0] === options.holiday ? [{ CODIGO: 1 }] : [];
 					if (sql.includes("TABLE_NAME='telephony_calls'")) return options.recordingCallId ? [{ ENGINE: "InnoDB" }] : [];
 					if (sql.startsWith("SELECT id FROM telephony_calls WHERE"))
 						return params[0] === options.recordingCallId && params[1] === 7 ? [{ id: params[0] }] : [];
@@ -627,6 +630,46 @@ function finishBatch() {
 		],
 	};
 }
+test("holiday rules reject explicit monitor, campaign and legacy finish dates before writes", async (t) => {
+	const previous = process.env.G02_ENABLED_INSTANCES;
+	process.env.G02_ENABLED_INSTANCES = "alpha";
+	t.after(() => {
+		if (previous === undefined) delete process.env.G02_ENABLED_INSTANCES;
+		else process.env.G02_ENABLED_INSTANCES = previous;
+	});
+	const day = "2026-12-25";
+	const scheduledAt = day + " 10:30:00";
+	const f = await fixture(t, { agendaFeriado: "NAO", holiday: day, generationCount: 2 });
+
+	const monitor = batch();
+	monitor.statements[0].sql = "UPDATE campanhas_clientes cc SET cc.DT_AGENDAMENTO=?,cc.OPERADOR=? WHERE cc.CODIGO=?";
+	monitor.statements[0].params = [scheduledAt, 20, 1];
+	const generation = generationBatch();
+	generation.statements[1].sql = "INSERT INTO campanhas_clientes (CLIENTE,CAMPANHA,DT_AGENDAMENTO) SELECT CODIGO,?,? FROM clientes";
+	generation.statements[1].params = [12, scheduledAt];
+	const finish = finishBatch();
+	finish.statements[0].sql = "UPDATE campanhas_clientes SET RESULTADO=?,DT_AGENDAMENTO=? WHERE CODIGO=? AND EXISTS (SELECT 1 FROM resultados r WHERE r.CODIGO=? AND r.COD_ACAO <=> ?)";
+	finish.statements[0].params = [9, scheduledAt, 41, 9, 2];
+
+	for (const input of [monitor, generation, finish]) {
+		const from = f.queries.length;
+		const response = await f.send(input);
+		assert.equal(response.status, 409);
+		assert.equal(response.body.code, "TENANT_SCHEDULE_HOLIDAY_BLOCKED");
+		assert.equal(response.body.outcome, "NOT_COMMITTED");
+		assert.ok(f.transactions.at(-1).tables.includes("feriados"));
+		const queries = f.queries.slice(from);
+		assert.deepEqual(queries.at(-1).params, [day]);
+		assert.equal(queries.some(({ sql }) => /^(UPDATE|INSERT)\s/.test(sql)), false);
+	}
+
+	const from = f.queries.length;
+	finish.statements[0].params[4] = 3; // computed return
+	assert.equal((await f.send(finish)).status, 200);
+	assert.equal((await f.send(batch())).status, 200); // operator-only change
+	assert.equal((await f.send(monitor, { path: "/api/instances/beta/transactions" })).status, 200);
+	assert.equal(f.queries.slice(from).some(({ sql }) => sql.includes("AGENDA_FERIADO")), false);
+});
 test("finalization locks one schedule and atomically requires schedule, history and receipt acknowledgements", async (t) => {
 	const f = await fixture(t);
 	assert.deepEqual(await f.send(finishBatch()), {

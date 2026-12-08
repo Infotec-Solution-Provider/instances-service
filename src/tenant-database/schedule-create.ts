@@ -1,5 +1,6 @@
 import { TenantDatabaseError } from "./error";
 import type { TenantTransaction } from "./transaction";
+import { requireHolidaySchedulingAllowed } from "./schedule-holiday";
 
 export const scheduleCreateOperation = "crm.schedule.create";
 export const scheduleCreateTables = ["clientes", "operadores", "campanhas", "campanhas_clientes"];
@@ -74,6 +75,7 @@ export async function createSchedule(tx: TenantTransaction, input: ScheduleCreat
 		"SELECT CODIGO FROM campanhas WHERE CODIGO=? LOCK IN SHARE MODE", [input.campaignId],
 	);
 	if (!campaign.length) return fail("CAMPAIGN");
+	await requireHolidaySchedulingAllowed(tx, input.scheduledAt);
 
 	const phones = [1, 2, 3].map(slot => phone(customer[`FONE${slot}`], customer[`AREA${slot}`]));
 	const descriptions = phones.map((number, index) => number ? customer[`DESC_FONE${index + 1}`] ?? null : null);
