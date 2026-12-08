@@ -8,6 +8,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { Router } from "express";
 import { getTenantDatabase } from "../services/tenant-database.service";
 import { TenantDatabaseError } from "../tenant-database/error";
+import { erpPurchasesOperation, erpPurchasesTables, importErpPurchases, parseErpPurchases } from "../tenant-database/erp-purchases-import";
 import {
 	noActionConfirmOperation,
 	noActionOperation,
@@ -173,7 +174,7 @@ function customerBatch(batch: Record<string, unknown>): Batch {
 		receipt &&
 		(batch["customerId"] !== 0 ||
 			batch["syncPhones"] !== true ||
-			batch["statements"].length !== 1 ||
+			(receipt.identity !== "erp" && batch["statements"].length !== 1) ||
 			!["crm_import_receipts", "operadores"].every((table) =>
 				(batch["tables"] as unknown[]).includes(table),
 			))
@@ -652,6 +653,14 @@ export function createTenantTransactionsRouter(
 				});
 				return res.json({ data });
 			}
+			if (req.body?.operation === erpPurchasesOperation) {
+				const command = parseErpPurchases(req.body);
+				const data = await database().transaction(
+					req.params["instance"]!, erpPurchasesOperation, erpPurchasesTables,
+					(tx) => importErpPurchases(tx, command),
+				);
+				return res.json({ data });
+			}
 			if (req.body?.operation === scheduleCreateOperation) {
 				const command = parseScheduleCreate(req.body);
 				const instance = req.params["instance"]!;
@@ -979,9 +988,10 @@ export function createTenantTransactionsRouter(
 								batch.importReceipt,
 							);
 							if (existingId !== null)
-								return [
-									{ affectedRows: 1, insertId: existingId },
-								];
+								return batch.statements.map((statement, index) => ({
+									affectedRows: statement.expectAffectedRows,
+									...(index === 0 ? { insertId: existingId } : {}),
+								}));
 						}
 						if (batch.customerId) {
 							if (customerAudit) {

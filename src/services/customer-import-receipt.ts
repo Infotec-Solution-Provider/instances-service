@@ -4,7 +4,7 @@ import type { TenantTransaction } from "../tenant-database/transaction";
 export interface CustomerImportReceipt {
 	key: string;
 	actorId: number;
-	identity: "document" | "phone";
+	identity: "document" | "phone" | "erp";
 	requestHash: string;
 }
 const fail = (code = "TENANT_TRANSACTION_INVALID_REQUEST"): never => {
@@ -20,15 +20,15 @@ export function parseImportReceipt(value: unknown): CustomerImportReceipt {
 				!["key", "actorId", "identity", "requestHash"].includes(key),
 		) ||
 		typeof input["key"] !== "string" ||
-		!/^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}:[1-9]\d{0,2}$/.test(
+		!/^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}:[1-9]\d{0,15}$/.test(
 			input["key"],
 		) ||
 		Number(input["key"].split(":")[1]) < 2 ||
-		Number(input["key"].split(":")[1]) > 501 ||
+		!Number.isSafeInteger(Number(input["key"].split(":")[1])) ||
 		!Number.isInteger(input["actorId"]) ||
 		Number(input["actorId"]) < 1 ||
 		Number(input["actorId"]) > 2147483647 ||
-		!["document", "phone"].includes(String(input["identity"])) ||
+		!["document", "phone", "erp"].includes(String(input["identity"])) ||
 		typeof input["requestHash"] !== "string" ||
 		!/^[a-f0-9]{64}$/.test(input["requestHash"])
 	)
@@ -152,20 +152,21 @@ export async function writeImportReceipt(
 	)
 		return fail();
 	const columns = await tx.execute<{ COLUMN_NAME: string }[]>(
-		"SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='clientes' AND COLUMN_NAME IN ('CPF_CNPJ','AREA1','FONE1','AREA2','FONE2','AREA3','FONE3','AREAFAX','FAX') ORDER BY ORDINAL_POSITION LIMIT 10",
+		"SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='clientes' AND COLUMN_NAME IN ('CPF_CNPJ','COD_ERP','AREA1','FONE1','AREA2','FONE2','AREA3','FONE3','AREAFAX','FAX') ORDER BY ORDINAL_POSITION LIMIT 11",
 	);
 	const names = new Set(columns.map((column) => column.COLUMN_NAME));
 	const pairs = slots.filter(
 		([area, number]) => names.has(area) && names.has(number),
 	);
 	if (
-		!pairs.length ||
-		(receipt.identity === "document" && !names.has("CPF_CNPJ"))
+		(receipt.identity !== "erp" && !pairs.length) ||
+		(receipt.identity === "document" && !names.has("CPF_CNPJ")) ||
+		(receipt.identity === "erp" && !names.has("COD_ERP"))
 	)
 		return fail("TENANT_IMPORT_RECEIPT_SCHEMA_UNSUPPORTED");
 	const fields = [
 		...(names.has("CPF_CNPJ") ? ["CPF_CNPJ"] : []),
-		...pairs.flat(),
+		...(receipt.identity === "erp" ? ["COD_ERP"] : pairs.flat()),
 	];
 	const rows = await tx.execute<Record<string, unknown>[]>(
 		`SELECT ${fields.map((field) => `\`${field}\``).join(",")} FROM clientes WHERE CODIGO=? FOR UPDATE`,
@@ -183,6 +184,12 @@ export async function writeImportReceipt(
 		return fail("TENANT_IMPORT_IDENTITY_INVALID");
 	const clauses: string[] = [],
 		params: unknown[] = [customerId];
+	if (receipt.identity === "erp") {
+		const erpCode = String(rows[0]!["COD_ERP"] ?? "");
+		if (!erpCode.trim()) return fail("TENANT_IMPORT_IDENTITY_INVALID");
+		clauses.push("TRIM(`COD_ERP`)=?");
+		params.push(erpCode.trim());
+	}
 	if (document) {
 		clauses.push(`${normalizedSql("CPF_CNPJ")}=?`);
 		params.push(document);

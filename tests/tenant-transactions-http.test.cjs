@@ -8,6 +8,7 @@ const {
 	createTenantTransactionsRouter,
 } = require("../dist/controllers/tenant-transactions.controller");
 const { TenantDatabaseError } = require("../dist/tenant-database/error");
+const { writeImportReceipt } = require("../dist/services/customer-import-receipt");
 
 const key = "local-test-only-transaction-key-0123456789";
 const fixedNow = 1_792_400_000_000;
@@ -1222,6 +1223,7 @@ function importBatch() {
 test("G12 binds receipt to actor and request inside the policy lock, commits only after N01 and duplicate checks", async (t) => {
 	const f = await fixture(t, { phoneColumns: phoneColumns() });
 	const body = importBatch();
+	body.importReceipt.key = body.importReceipt.key.replace(":2", ":503");
 	assert.deepEqual(await f.send(body), {
 		status: 200,
 		body: { data: [{ affectedRows: 1, insertId: 41 }] },
@@ -1296,6 +1298,7 @@ test("G12 rejects unsupported envelopes and metadata and refuses duplicate or fa
 		(b) => delete b.syncPhones,
 		(b) => b.tables.splice(b.tables.indexOf("crm_import_receipts"), 1),
 		(b) => (b.importReceipt.key = b.importReceipt.key.replace(":2", ":1")),
+		(b) => (b.importReceipt.key = b.importReceipt.key.replace(":2", ":9007199254740992")),
 		(b) => (b.importReceipt.requestHash = "A".repeat(64)),
 		(b) => (b.importReceipt.sql = "INSERT INTO crm_import_receipts"),
 		(b) => (b.importReceipt.identity = "all"),
@@ -1338,6 +1341,21 @@ test("G12 rejects unsupported envelopes and metadata and refuses duplicate or fa
 		(await failed.send(importBatch())).body.code,
 		"TENANT_TRANSACTION_QUERY_FAILED",
 	);
+});
+test("G13 receipt checks the stored ERP identity under the policy lock and refuses a duplicate", async () => {
+	const receipt = { ...importBatch().importReceipt, identity: "erp" };
+	const seen = [];
+	const tx = {
+		async execute(sql, params) {
+			seen.push({ sql, params });
+			if (sql.includes("information_schema.COLUMNS")) return [{ COLUMN_NAME: "COD_ERP" }];
+			if (sql.startsWith("SELECT `COD_ERP`")) return [{ COD_ERP: "ERP-504" }];
+			if (sql.includes("TRIM(`COD_ERP`)=?")) return [{ CODIGO: 41 }];
+			throw new Error("Unexpected write of a duplicate receipt");
+		},
+	};
+	await assert.rejects(writeImportReceipt(tx, receipt, 42), { code: "TENANT_IMPORT_DUPLICATE" });
+	assert.deepEqual(seen.at(-1).params, [42, "ERP-504"]);
 });
 function combinedFinishBatch() {
 	const b = surveyBatch();
