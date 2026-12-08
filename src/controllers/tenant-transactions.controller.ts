@@ -55,11 +55,16 @@ import {
 	transferTables,
 } from "../tenant-database/administration-transfer";
 
-const noActionDatabases = new Map([
+const reviewedHomologCrmDatabases = new Map([
 	["homolog", "homolog-crm"],
 	["suprimaxxi", "homolog-crm-suprimaxxi"],
 	["infotec", "crm-sgr-infotec-prod"],
 ]);
+
+function reviewedHomologCrmDatabase(instance: string) {
+	if (instance === "infotec" && process.env["ADMIN_ENVIRONMENT"] !== "homolog") return undefined;
+	return reviewedHomologCrmDatabases.get(instance);
+}
 
 const allowedTables = new Set([
 	"campanhas_clientes",
@@ -659,7 +664,7 @@ export function createTenantTransactionsRouter(
 			}
 			if (["crm.attendance.manual", "crm.attendance.manual.read"].includes(req.body?.operation)) {
 				const instance = req.params["instance"]!;
-				const expectedDatabase = instance === "homolog" ? "homolog-crm" : instance === "suprimaxxi" ? "homolog-crm-suprimaxxi" : null;
+				const expectedDatabase = reviewedHomologCrmDatabase(instance);
 				if (!expectedDatabase) return reject(403, "TENANT_MANUAL_ATTENDANCE_FORBIDDEN");
 				const isRead = req.body?.operation === "crm.attendance.manual.read";
 				const command = isRead ? null : parseManualAttendance(req.body);
@@ -669,8 +674,8 @@ export function createTenantTransactionsRouter(
 			if (req.body?.operation === noActionOperation) {
 				try {
 					const instance = req.params["instance"]!;
-					const expectedDatabase = noActionDatabases.get(instance);
-					if (!expectedDatabase || (instance === "infotec" && process.env["ADMIN_ENVIRONMENT"] !== "homolog")) {
+					const expectedDatabase = reviewedHomologCrmDatabase(instance);
+					if (!expectedDatabase) {
 						return reject(403, "TENANT_NO_ACTION_FORBIDDEN");
 					}
 					const command = parseNoActionCommand(req.body);

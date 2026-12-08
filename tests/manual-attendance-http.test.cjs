@@ -7,6 +7,7 @@ const {
 } = require("../dist/controllers/tenant-transactions.controller");
 
 test("manual attendance pins reads and writes to the reviewed homolog databases", async () => {
+	const originalEnvironment = process.env.ADMIN_ENVIRONMENT;
 	const key = "local-test-only-transaction-key-0123456789";
 	const calls = [];
 	const app = express();
@@ -79,7 +80,29 @@ test("manual attendance pins reads and writes to the reviewed homolog databases"
 		});
 		assert.equal((await send("other", write)).status, 403);
 		assert.equal(calls.length, 2);
+
+		const read = {
+			operation: "crm.attendance.manual.read",
+			action: "options",
+			actorId: 7,
+			customerId: 3,
+		};
+		process.env.ADMIN_ENVIRONMENT = "production";
+		assert.equal((await send("infotec", read)).status, 403);
+		assert.equal((await send("infotec", write)).status, 403);
+		assert.equal(calls.length, 2);
+
+		process.env.ADMIN_ENVIRONMENT = "homolog";
+		assert.equal((await send("infotec", read)).status, 200);
+		assert.equal((await send("infotec", write)).status, 200);
+		assert.deepEqual(calls.slice(2).map(([instance, operation, , , destination]) =>
+			[instance, operation, destination]), [
+			["infotec", read.operation, { host: "127.0.0.1", port: 3306, database: "crm-sgr-infotec-prod" }],
+			["infotec", write.operation, { host: "127.0.0.1", port: 3306, database: "crm-sgr-infotec-prod" }],
+		]);
 	} finally {
+		if (originalEnvironment === undefined) delete process.env.ADMIN_ENVIRONMENT;
+		else process.env.ADMIN_ENVIRONMENT = originalEnvironment;
 		await new Promise((resolve, reject) =>
 			server.close((error) => (error ? reject(error) : resolve())),
 		);
