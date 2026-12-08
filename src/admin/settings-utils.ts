@@ -64,17 +64,21 @@ export function validateChanges(command: AdminCommand, catalog: AdminSetting[]):
   }
   return command.changes ?? [];
 }
-export async function readReceipt(query: Query, command: AdminCommand, lock = false): Promise<AdminMutationResult | null> {
-  const rows = await query<{ request_hash: string; result_json: string | object }[]>(`SELECT request_hash,result_json FROM ${receiptTable} WHERE operation_id=?${lock ? " FOR UPDATE" : ""}`, [command.operationId!]);
-  if (!rows[0]) return null;
-  if (command.action !== "getReceipt" && rows[0].request_hash !== requestFingerprint(command)) throw new AdminProtocolError(409, "Operação reutilizada com outro conteúdo.");
-  const stored = (typeof rows[0].result_json === "string" ? JSON.parse(rows[0].result_json) : rows[0].result_json) as { actor: { instance: string; userId: number }; tenant: string; source: string; target: unknown; result: AdminMutationResult };
+type StoredAdminReceipt = { request_hash: string; result_json: string | object };
+export function decodeAdminReceipt(row: StoredAdminReceipt | undefined, command: AdminCommand): AdminMutationResult | null {
+  if (!row) return null;
+  if (command.action !== "getReceipt" && row.request_hash !== requestFingerprint(command)) throw new AdminProtocolError(409, "Operação reutilizada com outro conteúdo.");
+  const stored = (typeof row.result_json === "string" ? JSON.parse(row.result_json) : row.result_json) as { actor: { instance: string; userId: number }; tenant: string; source: string; target: unknown; result: AdminMutationResult };
   const actor = actorContext.getStore();
   if (!actor || stored.actor?.instance !== actor.instance || stored.actor.userId !== actor.userId || stored.tenant !== command.tenant || stored.source !== command.source || canonical(stored.target ?? null) !== canonical(command.target ?? null)) throw new AdminProtocolError(409, "O recibo pertence a outro ator ou recurso.");
   const result = stored.result;
   if (!result) throw new AdminProtocolError(503, "Operação iniciada sem confirmação. A ação não será repetida automaticamente.");
   if (result.snapshot && (result.snapshot.tenant !== command.tenant || result.snapshot.source !== command.source)) throw new AdminProtocolError(409, "O recibo pertence a outro recurso.");
   return result;
+}
+export async function readReceipt(query: Query, command: AdminCommand, lock = false): Promise<AdminMutationResult | null> {
+  const rows = await query<StoredAdminReceipt[]>(`SELECT request_hash,result_json FROM ${receiptTable} WHERE operation_id=?${lock ? " FOR UPDATE" : ""}`, [command.operationId!]);
+  return decodeAdminReceipt(rows[0], command);
 }
 export async function writeReceipt(query: Query, command: AdminCommand, result: AdminMutationResult): Promise<void> {
   await insertReceipt(query, command, result);
@@ -85,8 +89,11 @@ function receiptEnvelope(command: AdminCommand, result: AdminMutationResult | nu
   return { actor: { instance: actor.instance, userId: actor.userId }, tenant: command.tenant!, source: command.source!, target: command.target ?? null, result };
 }
 async function insertReceipt(query: Query, command: AdminCommand, result: AdminMutationResult | null): Promise<void> {
-  const stored = receiptEnvelope(command, result);
-  await query(`INSERT INTO ${receiptTable} (operation_id,request_hash,result_json,created_at) VALUES (?,?,?,UTC_TIMESTAMP())`, [command.operationId!, requestFingerprint(command), JSON.stringify(stored)]);
+  const stored = encodeAdminReceipt(command, result);
+  await query(`INSERT INTO ${receiptTable} (operation_id,request_hash,result_json,created_at) VALUES (?,?,?,UTC_TIMESTAMP())`, [command.operationId!, stored.request_hash, stored.result_json]);
+}
+export function encodeAdminReceipt(command: AdminCommand, result: AdminMutationResult | null) {
+  return { request_hash: requestFingerprint(command), result_json: JSON.stringify(receiptEnvelope(command, result)) };
 }
 export const beginApplyReceipt = (query: Query, command: AdminCommand): Promise<void> => insertReceipt(query, command, null);
 export async function completeReceipt(query: Query, command: AdminCommand, result: AdminMutationResult): Promise<void> {

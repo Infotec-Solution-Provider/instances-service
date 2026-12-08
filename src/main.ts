@@ -12,6 +12,7 @@ import GeoController from "./controllers/geo.controller";
 import { Logger, logRoutes } from "@in.pulse-crm/utils";
 import { startZeroTierRecovery } from "./services/zerotier-recovery.service";
 import { createTenantTransactionsRouter } from "./controllers/tenant-transactions.controller";
+import { createOperationalLogRetentionRouter } from "./controllers/operational-log-retention.controller";
 
 import { createCatalogOrderingRouter } from "./controllers/catalog-ordering.controller";
 import { createExtensionAssignmentRouter } from "./controllers/extension-assignment.controller";
@@ -36,6 +37,7 @@ app.use(express.urlencoded({ limit: "20mb", extended: true }));
 app.use(cors());
 app.use(createAdminRouter());
 app.use(adminParserError);
+app.use(createOperationalLogRetentionRouter());
 app.use(createTenantTransactionsRouter());
 app.use(createCatalogOrderingRouter());
 app.use(createExtensionAssignmentRouter());

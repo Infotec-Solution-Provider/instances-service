@@ -1,5 +1,5 @@
 import "dotenv/config";
-import { closeOperationalLogPolicyClient, operationalLogDestinationAllowed, operationalLogPolicyClient, readOperationalLogPolicy } from "../services/operational-log-policy.service";
+import { closeOperationalLogPolicyClient, withOperationalLogPolicy } from "../services/operational-log-policy.service";
 import { prisma } from "../services/prisma.service";
 import { closeTenantDatabase, getTenantDatabase } from "../services/tenant-database.service";
 import { archiveTable, purgeExpiredOperationalLogPayloads } from "../tenant-database/operational-log-retention";
@@ -7,17 +7,14 @@ import { archiveTable, purgeExpiredOperationalLogPayloads } from "../tenant-data
 async function purge(tenant: string) {
 	if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,190}$/.test(tenant))
 		throw new Error("Informe exatamente um tenant configurado.");
-	const db = operationalLogPolicyClient();
-	if (!db) throw new Error("O banco de permissões do log operacional ainda não foi configurado.");
 	let cleared = 0;
 	for (let batch = 0; batch < 100; batch++) {
-		const count = await db.$transaction(async tx => {
-			const policy = await readOperationalLogPolicy(tx, tenant, "share");
-			if (!policy || !operationalLogDestinationAllowed(tenant, policy)) throw new Error("O tenant não tem uma política de arquivo disponível para este destino.");
+		const count = await withOperationalLogPolicy(tenant, null, true, async policy => {
+			if (!policy) throw new Error("O tenant não tem uma política de arquivo disponível para este destino.");
 			return getTenantDatabase().transaction(
 				tenant, "crm.operational-log.purge", [archiveTable], purgeExpiredOperationalLogPayloads, policy,
 			);
-		}, { maxWait: 2_000, timeout: 75_000 });
+		});
 		cleared += count;
 		if (count < 100) return { tenant, cleared, mayHaveMore: false };
 	}

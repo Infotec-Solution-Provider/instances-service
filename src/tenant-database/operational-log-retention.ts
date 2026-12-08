@@ -141,7 +141,7 @@ async function activeAdmin(tx: TenantTransaction, actorId: number, write: boolea
 	return actor;
 }
 
-async function writeLayout(tx: TenantTransaction) {
+export async function checkOperationalLogTableRelationships(tx: Pick<TenantTransaction, "execute">) {
 	const writtenTables = operationalLogTables.slice(1);
 	const marks = writtenTables.map(() => "?").join(",");
 	const triggers = await tx.execute<unknown[]>(
@@ -159,6 +159,10 @@ async function writeLayout(tx: TenantTransaction) {
 	if (references.some(row =>
 		Number(row.local) !== 1 || row.tableName !== "_logdetalhe" || row.columnName !== "CODIGOLOG" ||
 		row.target !== "_log" || row.targetColumn !== "CODIGO")) return reject("SCHEMA");
+}
+
+async function writeLayout(tx: TenantTransaction) {
+	await checkOperationalLogTableRelationships(tx);
 	const [ipColumn] = await tx.execute<{ width: number }[]>(
 		"SELECT CHARACTER_MAXIMUM_LENGTH AS width FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='_logmovimento' AND COLUMN_NAME='IP'",
 	);
