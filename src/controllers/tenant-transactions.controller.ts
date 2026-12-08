@@ -54,6 +54,12 @@ import {
 	transferCustomers,
 	transferTables,
 } from "../tenant-database/administration-transfer";
+import {
+	administrationActionTables,
+	administrationActionsOperation,
+	parseAdministrationAction,
+	runAdministrationAction,
+} from "../tenant-database/administration-actions";
 
 const reviewedHomologCrmDatabases = new Map([
 	["homolog", "homolog-crm"],
@@ -727,6 +733,16 @@ export function createTenantTransactionsRouter(
                 const result = await database().transaction(req.params["instance"]!, command.operation, resultCorrectionTables, tx => correctScheduleResult(tx, command));
                 return res.json({ data: result });
             }
+			if (req.body?.operation === administrationActionsOperation) {
+				const command = parseAdministrationAction(req.body);
+				const data = await database().transaction(
+					req.params["instance"]!,
+					administrationActionsOperation,
+					administrationActionTables(command),
+					(tx) => runAdministrationAction(tx, command),
+				);
+				return res.json({ data });
+			}
 			if (req.body?.operation === "crm.administration.transfer") {
 				const command = parseTransfer(req.body);
 				const result = await database().transaction(
@@ -1092,6 +1108,11 @@ export function createTenantTransactionsRouter(
 				const status = safe.code.endsWith("_INVALID") ? 400
 					: safe.code.endsWith("_FORBIDDEN") ? 403
 					: safe.code.endsWith("_WRITE") ? 503 : 409;
+				return reject(status, safe.code, safe.outcome);
+			}
+			if (req.body?.operation === administrationActionsOperation && safe.code.startsWith("TENANT_ADMINISTRATION_")) {
+				const status = safe.code.endsWith("_FORBIDDEN") ? 403 :
+					safe.code.endsWith("_WRITE_FAILED") ? 503 : 409;
 				return reject(status, safe.code, safe.outcome);
 			}
 			return reject(

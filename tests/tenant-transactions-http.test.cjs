@@ -327,6 +327,31 @@ test("administration accepts only the structured signed command and owns its tab
 	]);
 });
 
+test("G22 requires a signed structured command and keeps transaction tables server-side", async (t) => {
+	const f = await fixture(t, { error: new TenantDatabaseError("TENANT_ADMINISTRATION_SELECTION_CHANGED") });
+	const command = {
+		operation: "crm.administration.actions",
+		action: "apply",
+		kind: "release",
+		actorId: 99,
+		customerIds: [1, 12],
+		operationId: randomUUID(),
+		version: "a".repeat(64),
+	};
+	assert.equal((await f.send(command, { headers: { "content-type": "application/json" } })).status, 401);
+	for (const patch of [{ statements: batch().statements }, { tenant: "other" }, { decision: "approve" }, { customerIds: [1, 1] }])
+		assert.equal((await f.send({ ...command, ...patch })).status, 400);
+	assert.deepEqual(await f.send(command), {
+		status: 409,
+		body: { code: "TENANT_ADMINISTRATION_SELECTION_CHANGED", outcome: "NOT_COMMITTED" },
+	});
+	assert.deepEqual(f.transactions, [{
+		instance: "alpha",
+		operation: "crm.administration.actions",
+		tables: ["operadores", "crm_administration_actions", "clientes", "campanhas_clientes", "fidelizacoes"],
+	}]);
+});
+
 test("G24 confirmation owns its transaction tables and requires the signed command", async (t) => {
 	const f = await fixture(t, { error: new TenantDatabaseError("TENANT_NO_ACTION_TRIGGERS") });
 	const path = "/api/instances/homolog/transactions";

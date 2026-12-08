@@ -15,6 +15,7 @@ import { noActionConfirmOperation, noActionOperation } from "./no-action-inactiv
 import { scheduleCreateOperation } from "./schedule-create";
 import { operationalLogOperation, operationalLogTables } from "./operational-log-retention";
 import { erpPurchasesOperation } from "./erp-purchases-import";
+import { administrationActionsOperation } from "./administration-actions";
 
 export class TenantDatabase {
 	private readonly admission: TenantAdmission;
@@ -161,6 +162,7 @@ export class TenantDatabase {
                     operation === "crm.schedule.correct-result" ||
 					operation === "crm.satisfaction.question.write" ||
 					operation === "crm.administration.transfer" ||
+					operation === administrationActionsOperation ||
 					operation === noActionOperation ||
 					operation === noActionConfirmOperation ||
 					operation === "crm.customer.write" ||
