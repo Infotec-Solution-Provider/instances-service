@@ -137,8 +137,17 @@ for (const port of ports) test(`claim, replay e finalização de reserva no MySQ
     assert.deepEqual(reserveHistory.params, ["Campanha", "op7", null, left.schedule.CLIENTE, left.schedule.CODIGO]);
     assert.deepEqual(reserveJournal.params.slice(0, 3), [left.schedule.CODIGO, 7, left.reservationId]);
     assert.deepEqual(left.templates.at(-1).params, [left.schedule.CODIGO, 7]);
+    const winningAttempt = left.templates.slice(left.templates.findLastIndex(statement => statement.purpose === "ordering"));
+    assert.deepEqual(winningAttempt.flatMap(statement => statement.delphiFile ?? []), ["q7.txt", "q-1.txt", "q0.txt", "q1_4.txt"]);
+    assert.equal(reservationUpdate.delphiFile, "q0.txt");
+    assert.equal(winningAttempt.filter(statement => statement.purpose === "candidate").at(-1).delphiFile, undefined);
+    assert.equal(reserveHistory.delphiFile, undefined);
+    assert.ok(left.templates.indexOf(reservationUpdate) < left.templates.indexOf(reserveHistory));
+    assert.equal(left.templates.at(-1).purpose, "details");
     assert.equal(left.templates.some(statement => statement.sql.includes("request_hash")), false);
-    assert.equal((await command("reserve", 7, { operationId: op7 })).reservationId, left.reservationId);
+    const replay = await command("reserve", 7, { operationId: op7 });
+    assert.equal(replay.reservationId, left.reservationId);
+    assert.equal(replay.templates.some(statement => Object.hasOwn(statement, "delphiFile")), false);
     const [tabA, tabB] = await Promise.all([
       command("reserve", 7, { operationId: randomUUID() }), command("reserve", 7, { operationId: randomUUID() }),
     ]);
@@ -168,6 +177,7 @@ for (const port of ports) test(`claim, replay e finalização de reserva no MySQ
     assert.equal(signedReservation.body.data.reservationId, left.reservationId);
     assert.deepEqual(signedReservation.body.data.templates.map(({ purpose, params }) => ({ purpose, params })),
       [{ purpose: "details", params: [scheduleId, 7] }]);
+    assert.equal(Object.hasOwn(signedReservation.body.data.templates[0], "delphiFile"), false);
     const [history] = (await admin.query("SELECT CODIGO FROM historico_cli"))[0];
     const [[snapshot]] = await admin.execute("SELECT * FROM campanhas_clientes WHERE CODIGO=?", [scheduleId]);
     const body = {

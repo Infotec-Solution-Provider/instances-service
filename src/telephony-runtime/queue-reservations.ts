@@ -2,7 +2,10 @@ import { createHash, randomUUID } from "node:crypto";
 import type { TenantDatabase } from "../tenant-database/tenant-database";
 import type { TenantTransaction } from "../tenant-database/transaction";
 import { fail, integer, uuid, type RuntimeCommand } from "./contract";
-import { DelphiQueueSelectionError, loadDelphiQueueSchedule, selectDelphiQueueCandidate } from "./delphi-queue";
+import {
+	DelphiQueueSelectionError, delphiSelectionFile, loadDelphiQueueSchedule,
+	selectDelphiQueueCandidate, type DelphiQueueBranch,
+} from "./delphi-queue";
 import { executeQueueStatement, type QueueSqlStatement } from "./queue-sql-trace";
 import { executeReservedLegacyCall } from "./reserved-legacy-call";
 import {
@@ -36,9 +39,12 @@ function only(input: Record<string, unknown>, names: string[]) {
 	if (Object.keys(input).some(name => !names.includes(name))) return fail("INVALID_REQUEST");
 }
 
-async function findCurrent(tx: TenantTransaction, actorId: number, claim: QueueReservation | null, templates: QueueSqlStatement[] = []) {
+async function findCurrent(
+	tx: TenantTransaction, actorId: number, claim: QueueReservation | null,
+	templates: QueueSqlStatement[] = [], newlyReservedBranch?: DelphiQueueBranch,
+) {
 	if (!claim) return empty(templates);
-	const result = await loadDelphiQueueSchedule(tx, actorId, claim.schedule_id);
+	const result = await loadDelphiQueueSchedule(tx, actorId, claim.schedule_id, newlyReservedBranch);
 	templates.push(...result.statements);
 	if (!result.row || !reservedScheduleMatches(claim, result.row)) return empty(templates);
 	return {
@@ -226,9 +232,14 @@ async function reserve(
 		const update = `UPDATE campanhas_clientes SET CONCLUIDO='SIM',OPERADOR_LIGACAO=?
 		 WHERE CODIGO=? AND CONCLUIDO=? AND OPERADOR <=> ? AND OPERADOR_LIGACAO <=> ? AND RESULTADO <=> ?`;
 		if (branch !== "q7") {
-			const ack = await executeQueueStatement<{ affectedRows: number }>(tx, templates, "details", update, [actorId, id, snapshot["CONCLUIDO"],
-				snapshot["OPERADOR"], snapshot["OPERADOR_LIGACAO"], snapshot["RESULTADO"]]);
+			const delphiFile = delphiSelectionFile(branch);
+			const ack = await executeQueueStatement<{ affectedRows: number }>(tx, templates, "details", update, [
+				actorId, id, snapshot["CONCLUIDO"], snapshot["OPERADOR"], snapshot["OPERADOR_LIGACAO"], snapshot["RESULTADO"],
+			], delphiFile);
 			if (ack.affectedRows !== 1) return fail("RESERVATION_CHANGED");
+			// Delphi writes each successful selection and claim as one UPDATE.
+			const selectedStatement = selected.statements.find(statement => statement.delphiFile === delphiFile);
+			if (selectedStatement) delete selectedStatement.delphiFile;
 		}
 		const { historyId, created } = await openAttempt(tx, actor, row, branch, templates);
 		const insert = `INSERT INTO ${queueStorage(tx.tenant).reservations}
@@ -239,7 +250,7 @@ async function reserve(
 			snapshot["CONCLUIDO"], snapshot["OPERADOR_LIGACAO"], snapshot["RESULTADO"], branch]);
 		await markInterruptedAttempts(tx, snapshot, templates);
 		await writeOperation(tx, operationId, actorId, hash, { reservationId });
-		const view = await findCurrent(tx, actorId, await lockQueueReservation(tx, actorId, id, reservationId), templates);
+		const view = await findCurrent(tx, actorId, await lockQueueReservation(tx, actorId, id, reservationId), templates, branch);
 		if (!view.schedule) return fail("RESERVATION_CHANGED");
 		return { ...view, resumed: branch === "q7" };
 	}

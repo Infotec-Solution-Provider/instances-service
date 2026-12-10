@@ -22,6 +22,10 @@ As opções de discagem usam os três telefones gravados na agenda, em ordem. A 
 
 O retorno do comando interno assinado lista as instruções da consulta em ordem de execução. Cada item contém o SQL parametrizado e os valores vinculados em `params`, na ordem dos marcadores. A seleção, a consulta da agenda reservada e as operações de reserva já registradas nessa trilha usam o mesmo formato.
 
+O campo interno `delphiFile` identifica o arquivo correspondente à etapa. Em `q-1.txt`, `q0.txt`, `q1.txt` e `q2.txt`, o Delphi grava o UPDATE com a subconsulta de seleção. O Web executa o SELECT de seleção e o UPDATE de reserva em separado. O nome legado acompanha o UPDATE quando a etapa reserva a agenda. Numa prévia ou tentativa sem escrita, acompanha o SELECT da etapa. Os arquivos preservam o SQL executado pelo Web.
+
+Para uma nova reserva confirmada, a releitura da agenda tem o nome `q1_3.txt` após `q-1`, `q1_4.txt` após `q0`, `q1_1.txt` após `q1` ou rediscagem e `q1_2.txt` após `q2`. A consulta de reserva existente e as releituras de `q7` ficam sem esse rótulo. `Q5.TXT` e `Q6.TXT` estão comentados no Delphi.
+
 Para validar a compatibilidade SQL, execute `npm run build` e `node --test tests/telephony-delphi-queue.test.cjs`. A variável `DELPHI_QUEUE_MYSQL_PORTS` aceita portas de instâncias descartáveis locais.
 
 ## Reserva e finalização

@@ -47,10 +47,20 @@ test("a trilha de seleção mantém os mesmos binds na ordem da execução", asy
   assert.equal(result.candidate.row, candidate);
   assert.deepEqual(result.candidate.blockedStates, ["RS"]);
   assert.deepEqual(result.statements.map(item => item.purpose), ["ordering", "candidate", "candidate"]);
+  assert.deepEqual(result.statements.map(item => item.delphiFile), [undefined, "q7.txt", undefined]);
   assert.deepEqual(result.statements.map(item => item.params), [[7], [18, 19, 17, 7], [9, referenceAt, referenceAt]]);
   assert.deepEqual(result.statements.map(({ sql, params }) => ({ sql, params })), executed);
   const current = await loadDelphiQueueSchedule(tx, 7, 41);
   assert.deepEqual(current.statements, [{ ...executed.at(-1), purpose: "details", params: [41, 7] }]);
+  for (const [branch, filename] of Object.entries({
+    "q-1": "q1_3.txt", q0: "q1_4.txt", q1: "q1_1.txt", q2: "q1_2.txt", redial: "q1_1.txt", q7: undefined,
+  })) {
+    const confirmed = await loadDelphiQueueSchedule(tx, 7, 41, branch);
+    assert.deepEqual(confirmed.statements, [{
+      ...current.statements[0], ...(filename ? { delphiFile: filename } : {}),
+    }]);
+    assert.deepEqual(executed.at(-1), { sql: current.statements[0].sql, params: [41, 7] });
+  }
 });
 
 const schema = [
@@ -144,16 +154,22 @@ async function checkDatabase(port) {
     await connection.query("UPDATE campanhas_clientes SET ORDEM=1 WHERE CODIGO IN (29,31,32,33,34,52,53)");
 
     const expected = [["q7", 10], ["q-1", 20], ["q0", 30], ["q1", 40], ["redial", 41], ["q2", 51]];
+    const candidateFiles = ["q7.txt", "q-1.txt", "q0.txt", "q1.txt", "q2.txt"];
     const excludedIds = [];
     for (const [branch, id] of expected) {
       const result = await selectDelphiQueueCandidate(tx, 7, { excludedIds });
       assert.equal(result.candidate?.branch, branch);
       assert.equal(Number(result.candidate?.row.CODIGO), id);
       assert(result.statements.every(statement => /^SELECT /.test(statement.sql)));
+      const selectedFile = branch === "redial" ? "q1.txt" : `${branch}.txt`;
+      assert.deepEqual(result.statements.flatMap(item => item.delphiFile ?? []),
+        candidateFiles.slice(0, candidateFiles.indexOf(selectedFile) + 1));
       assert(!result.statements.some(statement => statement.sql.includes("5133334444")));
       excludedIds.push(id);
     }
-    assert.equal((await selectDelphiQueueCandidate(tx, 7, { excludedIds })).candidate, null);
+    const empty = await selectDelphiQueueCandidate(tx, 7, { excludedIds });
+    assert.equal(empty.candidate, null);
+    assert.deepEqual(empty.statements.flatMap(item => item.delphiFile ?? []), candidateFiles);
     assert.equal((await loadDelphiQueueSchedule(tx, 7, 10)).row.CODIGO, 10);
     assert.equal((await loadDelphiQueueSchedule(tx, 7, 11)).row, null);
 
@@ -180,6 +196,7 @@ async function checkDatabase(port) {
       assert.equal(error.code, "TENANT_TELEPHONY_QUEUE_ORDER_MISSING");
       assert.deepEqual(error.statements.map(statement => statement.purpose), ["ordering"]);
       assert.deepEqual(error.statements[0].params, [7]);
+      assert.equal(error.statements[0].delphiFile, undefined);
       return true;
     });
   } finally {

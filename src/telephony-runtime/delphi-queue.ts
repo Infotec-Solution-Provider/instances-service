@@ -2,7 +2,7 @@ import type { TenantTransaction } from "../tenant-database/transaction";
 import { TenantDatabaseError } from "../tenant-database/error";
 import { fail, integer } from "./contract";
 import { compileDelphiQueueOrder } from "./delphi-queue-order";
-import { executeQueueStatement, type QueueSqlParam, type QueueSqlStatement } from "./queue-sql-trace";
+import { executeQueueStatement, type DelphiQueueFile, type QueueSqlParam, type QueueSqlStatement } from "./queue-sql-trace";
 
 type DelphiQueueStage = "q7" | "q-1" | "q0" | "q1" | "q2";
 export type DelphiQueueBranch = DelphiQueueStage | "redial";
@@ -59,6 +59,17 @@ interface QueueConfig {
 }
 
 const phases: readonly DelphiQueueStage[] = ["q7", "q-1", "q0", "q1", "q2"];
+const rereadFiles: Partial<Record<DelphiQueueBranch, DelphiQueueFile>> = {
+  "q-1": "q1_3.txt",
+  q0: "q1_4.txt",
+  q1: "q1_1.txt",
+  q2: "q1_2.txt",
+  redial: "q1_1.txt",
+};
+
+export function delphiSelectionFile(branch: DelphiQueueBranch): DelphiQueueFile {
+  return `${branch === "redial" ? "q1" : branch}.txt`;
+}
 const priorities = "-200,-102,-250,-240,-245,-260,-270,-280";
 const crmClock = "COALESCE(@inpulse_crm_transfer_at, NOW())";
 const rowProjection = `SELECT cc.*, c.NOME AS CAMPANHA_NOME,
@@ -200,7 +211,7 @@ export async function selectDelphiQueueCandidate(
   if (options.finishedId !== undefined) exclusions.push(integer(options.finishedId)!);
   for (const stage of phases) {
     const { sql, params } = candidateQuery(actorId, config, stage, exclusions);
-    const [row] = await read<DelphiQueueCandidate[]>("candidate", sql, params);
+    const [row] = await executeQueueStatement<DelphiQueueCandidate[]>(tx, statements, "candidate", sql, params, delphiSelectionFile(stage));
     if (!row) continue;
     const branch = stage === "q1" && Number(row.AGENDA) === -100 ? "redial" : stage;
     const activeStates = config.hasStatePriority
@@ -216,11 +227,14 @@ export async function selectDelphiQueueCandidate(
   return { candidate: null, statements };
 }
 
-export async function loadDelphiQueueSchedule(tx: TenantTransaction, actorId: number, scheduleId: number) {
+export async function loadDelphiQueueSchedule(
+  tx: TenantTransaction, actorId: number, scheduleId: number, newlyReservedBranch?: DelphiQueueBranch,
+) {
   const sql = `${rowProjection} WHERE cc.CODIGO = ? AND cc.OPERADOR_LIGACAO = ? AND c_.ATIVO = 'SIM' LIMIT 1`;
   const statements: QueueSqlStatement[] = [];
   const [row] = await executeQueueStatement<DelphiQueueCandidate[]>(
     tx, statements, "details", sql, [integer(scheduleId), integer(actorId)],
+    newlyReservedBranch === undefined ? undefined : rereadFiles[newlyReservedBranch],
   );
   return { row: row ?? null, statements };
 }
