@@ -5,6 +5,12 @@ import { handleWebSession } from "./web-session";
 import { pauseCutoffAvailable, pauseCutoffColumn, pausePolicyScope, semanticPauseInput } from "./operator-pause";
 import type { TenantTransaction } from "../tenant-database/transaction";
 import type { TenantDatabase } from "../tenant-database/tenant-database";
+import { queueActions, requireFinishReceipt, runQueueAction } from "./queue-reservations";
+import { delphiCandidatePhones, type DelphiQueueCandidate } from "./delphi-queue";
+import {
+	lockQueueReservation, lockQueueSchedule, lockReservedSchedule, queueDestination, queueStorage,
+	readQueueReservation, requireQueueStorage, reservationStorageAvailable, reservedScheduleMatches,
+} from "./queue-reservation-store";
 import {
 	fail,
 	integer,
@@ -324,6 +330,8 @@ export async function executeRuntime(
 			return fail("INVALID_REQUEST");
 		const number = text(input["number"], 64),
 			scheduleId = integer(input["scheduleId"], true);
+		const reservationId = input["reservationId"] == null ? null : uuid(input["reservationId"]);
+		if (reservationId && (direction !== "outgoing" || !scheduleId)) return fail("INVALID_REQUEST");
 		const dialedNumber = direction === "outgoing" && input["dialedNumber"] != null
 			? text(input["dialedNumber"], 32) : null;
 		if (direction === "outgoing" && !/^\+?[0-9*#]{1,32}$/.test(number))
@@ -351,17 +359,21 @@ export async function executeRuntime(
 		const automatic = input["requireAvailable"] === true;
 		if (automatic) {
 			const finishedId = integer(input["triggerFinishedId"])!;
-			const receipt = await tx.execute<Row[]>(
-				"SELECT 1 FROM telephony_finish_operations WHERE operation_id=? AND actor_id=? AND schedule_id=? LIMIT 1",
-				[callId, actorId, finishedId],
-			);
-			if (!receipt.length || !scheduleId || scheduleId === finishedId) return fail("SCHEDULE_UNAVAILABLE");
+			if (!scheduleId || scheduleId === finishedId || (reservationId && reservationId !== callId)) return fail("SCHEDULE_UNAVAILABLE");
+			if (reservationId) await requireFinishReceipt(tx, actorId, callId, finishedId);
+			else {
+				const receipt = await tx.execute<Row[]>(
+					"SELECT 1 FROM telephony_finish_operations WHERE operation_id=? AND actor_id=? AND schedule_id=? LIMIT 1",
+					[callId, actorId, finishedId],
+				);
+				if (!receipt.length) return fail("SCHEDULE_UNAVAILABLE");
+			}
 		}
 		if (
 			direction === "outgoing" &&
 			state["state"] !== "available" &&
 			!(
-				input["requireAvailable"] !== true &&
+				(!automatic || reservationId !== null) &&
 				state["state"] === "pending" &&
 				scheduleId &&
 				Number(state["pending_schedule_id"]) === scheduleId
@@ -371,7 +383,23 @@ export async function executeRuntime(
 		if (direction === "outgoing" && state["active_call_id"])
 			return fail("CALL_ACTIVE");
 		let customerId: number | null = null;
-		if (scheduleId) {
+		if (reservationId) {
+			await requireQueueStorage(tx, { write: true });
+			const claim = await lockQueueReservation(tx, actorId, scheduleId!, reservationId);
+			if (!claim) return fail("RESERVATION_CHANGED");
+			if (claim.call_id) {
+				const [previous] = await tx.execute<Row[]>(
+					"SELECT ended_at FROM telephony_calls WHERE id=? AND operator_id=? FOR UPDATE",
+					[claim.call_id, actorId],
+				);
+				if (!previous?.["ended_at"]) return fail("CALL_ACTIVE");
+			}
+			const schedule = await lockReservedSchedule(tx, claim);
+			customerId = Number(schedule["CLIENTE"]);
+			if (!delphiCandidatePhones(schedule as DelphiQueueCandidate).some(phone => phone.number === number))
+				return fail("INVALID_REQUEST");
+			await tx.execute(`UPDATE ${queueStorage(tx.tenant).reservations} SET call_id=? WHERE reservation_id=?`, [callId, reservationId]);
+		} else if (scheduleId) {
 			const hint = (
 				await tx.execute<Row[]>(
 					"SELECT CLIENTE FROM campanhas_clientes WHERE CODIGO=?",
@@ -472,16 +500,36 @@ export async function executeRuntime(
 			`UPDATE telephony_calls SET ${column[type]}=IF(${column[type]} IS NULL OR ${column[type]}>?, ?,${column[type]}),state=IF(ended_at IS NOT NULL AND ?=0,state,?),updated_at=UTC_TIMESTAMP() WHERE id=?`,
 			[at, at, terminal ? 1 : 0, nextState, callId],
 		);
-		if (call["schedule_id"] && type === "sent")
+		const scheduleId = call["schedule_id"] ? Number(call["schedule_id"]) : null;
+		const claim = scheduleId && state["active_call_id"] === callId && (type === "sent" || terminal)
+			&& await reservationStorageAvailable(tx) ? await lockQueueReservation(tx, actorId, scheduleId) : null;
+		if (claim?.call_id === callId && (type === "sent" || (terminal && call["sent_at"]))) {
+			const linkedSchedule = await lockQueueSchedule(tx, claim.schedule_id);
+			const ownsSchedule = reservedScheduleMatches(claim, linkedSchedule ?? undefined);
+			if (ownsSchedule && type === "sent") {
+				await tx.execute(
+					`UPDATE campanhas_clientes SET TELEFONE_LIGADO=?,DATA_HORA_LIG=DATE_ADD(?,INTERVAL
+					 TIMESTAMPDIFF(SECOND,@inpulse_crm_utc_at,@inpulse_crm_transfer_at) SECOND),DATA_HORA_FIM=NULL WHERE CODIGO=?`,
+					[call["number"], at, claim.schedule_id],
+				);
+			} else if (ownsSchedule) {
+				await tx.execute(
+					`UPDATE campanhas_clientes SET DATA_HORA_FIM=DATE_ADD(?,INTERVAL
+					 TIMESTAMPDIFF(SECOND,@inpulse_crm_utc_at,@inpulse_crm_transfer_at) SECOND) WHERE CODIGO=?`,
+					[at, claim.schedule_id],
+				);
+			}
+		} else if (call["schedule_id"] && type === "sent") {
 			await tx.execute(
 				"UPDATE campanhas_clientes SET OPERADOR_LIGACAO=?,TELEFONE_LIGADO=?,DATA_HORA_LIG=DATE_ADD(?,INTERVAL TIMESTAMPDIFF(SECOND,@inpulse_crm_utc_at,@inpulse_crm_transfer_at) SECOND),DATA_HORA_FIM=NULL WHERE CODIGO=? AND OPERADOR=? AND CONCLUIDO='NAO'",
 				[actorId, call["number"], at, call["schedule_id"], actorId],
 			);
-		if (call["schedule_id"] && terminal && call["sent_at"])
+		} else if (call["schedule_id"] && terminal && call["sent_at"]) {
 			await tx.execute(
 				"UPDATE campanhas_clientes SET DATA_HORA_FIM=DATE_ADD(?,INTERVAL TIMESTAMPDIFF(SECOND,@inpulse_crm_utc_at,@inpulse_crm_transfer_at) SECOND) WHERE CODIGO=? AND OPERADOR=? AND CONCLUIDO='NAO'",
 				[at, call["schedule_id"], actorId],
 			);
+		}
 		if (type === "answered" && !call["ended_at"])
 			await tx.execute(
 				"UPDATE telephony_operator_state SET active_call_id=?,version=version+1,updated_at=UTC_TIMESTAMP() WHERE operator_id=?",
@@ -611,7 +659,8 @@ export async function executeRuntime(
 				if (state["active_call_id"]) return fail("CALL_ACTIVE");
 				await beginPause(tx, state, reasonId, now, operationId);
 			} else {
-				const calls = await tx.execute<Row[]>(
+				const reservation = await reservationStorageAvailable(tx) ? await readQueueReservation(tx, actorId) : null;
+				const calls = reservation ? [reservation] : await tx.execute<Row[]>(
 					"SELECT c.schedule_id FROM telephony_calls c INNER JOIN campanhas_clientes cc ON cc.CODIGO=c.schedule_id WHERE c.operator_id=? AND cc.OPERADOR=? AND cc.CONCLUIDO='NAO' ORDER BY c.sequence_id DESC LIMIT 1",
 					[actorId, actorId],
 				);
@@ -736,6 +785,9 @@ export async function runRuntime(
 	tenant: string,
 	command: RuntimeCommand,
 ) {
+	if (queueActions.some(action => action === command.action)) {
+		return runQueueAction(database, tenant, command, lockState);
+	}
 	// Detect disabled/unmigrated tenants through existing tables before touching new tables.
 	const enabled = await database.transaction(
 		tenant,
@@ -783,5 +835,7 @@ export async function runRuntime(
 			if (triggers.length) return fail("UNREVIEWED_TRIGGERS");
 			return executeRuntime(tx, command);
 		},
+		command.action === "event" || command.action === "pause" || (command.action === "prepare" && command.input["reservationId"] != null)
+			? queueDestination(tenant) : undefined,
 	);
 }

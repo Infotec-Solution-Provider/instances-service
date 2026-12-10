@@ -19,11 +19,20 @@ import {
 	runNoAction,
 } from "../tenant-database/no-action-inactivation";
 import { parseRepair, repairOperation, repairTables, runCampaignRepair } from "../crm-campaign-repair/service";
-import { parseRuntimeCommand } from "../telephony-runtime/contract";
-import { runRuntime, afterTelephonyFinish } from "../telephony-runtime/runtime";
+import { parseRuntimeCommand, uuid as runtimeUuid } from "../telephony-runtime/contract";
+import { runRuntime, afterTelephonyFinish, lockTelephonyOperator } from "../telephony-runtime/runtime";
+import {
+	closeQueueHistory, deleteQueueReservation, ensureQueueCallFinished, lockQueueActor, lockQueueReservation,
+	lockReservedSchedule, queueAttemptPhone, queueDestination, requireQueueStorage, reservationRuntimeEnabled,
+	type QueueReservation,
+} from "../telephony-runtime/queue-reservation-store";
+import {
+	createReservedLegacySuccessor, legacyFinishHistorySql, legacyFinishReceiptSql, reservedFinishClock,
+	reservedLegacyFinishUpdate, type ReservedLegacyFinish,
+} from "../telephony-runtime/reserved-queue-finish";
 import { isLegacyRecordingCall, lockLegacyRecordingCall, linkLegacyRecordingHistory, type LegacyRecordingCall } from "../telephony-runtime/legacy-recording-link";
 import { parsePauseEligibility, operatorPauseEligibility } from "../telephony-runtime/operator-pause";
-import { parseFinishV2, FinishV2Error } from "../telephony-finish-v2/contract";
+import { civil, parseFinishV2, FinishV2Error } from "../telephony-finish-v2/contract";
 import { finishTelephonyV2, finishV2Tables } from "../telephony-finish-v2/finish";
 import type { TenantDatabase } from "../tenant-database/tenant-database";
 import { synchronizeCustomerPhones } from "../services/customer-phone-sync";
@@ -121,6 +130,7 @@ interface Batch {
 	blockApprovalRequired?: boolean;
 	proposalScope?: ProposalScope;
 	recordingCall?: LegacyRecordingCall;
+	reservation?: ReservedLegacyFinish;
 	customerId?: number;
 	customerAudit?: CustomerAuditRequest;
 	syncPhones?: boolean;
@@ -348,12 +358,36 @@ function parseBatch(value: unknown): Batch {
 		return questionBatch(batch);
 	const generation = batch["operation"] === "crm.campaign.generate";
 	const finish = batch["operation"] === "telephony.schedule.finish";
+	const reservationId = batch["reservationId"];
+	let reservation: ReservedLegacyFinish | undefined;
+	const reservationFields = ["reservationActorId", "reservationNextAt", "reservationRedialPhone", "reservationDelegateId"];
+	if (reservationId !== undefined) {
+		const actorId = batch["reservationActorId"], redialPhone = batch["reservationRedialPhone"], delegateId = batch["reservationDelegateId"];
+		if (!finish || !Number.isInteger(actorId) || Number(actorId) < 1 || Number(actorId) > 2147483647 ||
+			(redialPhone !== undefined && (typeof redialPhone !== "string" || !/^\d{10,12}$/.test(redialPhone))) ||
+			(delegateId !== undefined && (!Number.isInteger(delegateId) || Number(delegateId) < 1 || Number(delegateId) > 2147483647)))
+			return invalid();
+		let nextAt: string | undefined;
+		try {
+			nextAt = batch["reservationNextAt"] === undefined ? undefined : civil(batch["reservationNextAt"]);
+		} catch (error) {
+			if (error instanceof FinishV2Error) return invalid();
+			throw error;
+		}
+		reservation = {
+			id: runtimeUuid(reservationId), actorId: Number(actorId),
+			...(nextAt ? { nextAt } : {}),
+			...(typeof redialPhone === "string" ? { redialPhone } : {}),
+			...(delegateId !== undefined ? { delegateId: Number(delegateId) } : {}),
+		};
+	} else if (reservationFields.some(key => batch[key] !== undefined)) return invalid();
 	const blockApprovalRequired = batch["blockApprovalRequired"];
 	if (blockApprovalRequired !== undefined && (!finish || typeof blockApprovalRequired !== "boolean"))
 		return invalid();
 	const survey = finish && batch["surveyQuestions"] !== undefined;
 	const recordingCall = batch["recordingCall"];
-	if (recordingCall !== undefined && (!finish || !isLegacyRecordingCall(recordingCall))) return invalid();
+	if (recordingCall !== undefined && (!finish || !isLegacyRecordingCall(recordingCall) ||
+		(reservation && recordingCall.actorId !== reservation.actorId))) return invalid();
 	if (
 		survey &&
 		(!Array.isArray(batch["surveyQuestions"]) ||
@@ -404,7 +438,7 @@ function parseBatch(value: unknown): Batch {
 					"tables",
 					"statements",
 					...(generation ? ["campaignId"] : []),
-					...(finish ? ["scheduleId", "surveyQuestions", "recordingCall", "blockApprovalRequired"] : []),
+					...(finish ? ["scheduleId", "surveyQuestions", "recordingCall", "blockApprovalRequired", "reservationId", ...reservationFields] : []),
 				].includes(key),
 		) ||
 		(generation &&
@@ -439,6 +473,7 @@ function parseBatch(value: unknown): Batch {
 			? finishProposalStatements(
 					batch["statements"].slice(baseCount),
 					Number(batch["scheduleId"]),
+					reservation?.actorId,
 				)
 			: [];
 	if (
@@ -545,6 +580,21 @@ function parseBatch(value: unknown): Batch {
 				expectAffectedRows: Number(statement["expectAffectedRows"]),
 			};
 		});
+	if (reservation) {
+		const [update, history, receipt] = statements;
+		if (update?.sql !== reservedLegacyFinishUpdate || update.params.length !== 32 || update.params[2] !== "SIM" ||
+			update.params[3] !== reservation.actorId || update.params[8] !== batch["scheduleId"] ||
+			history?.sql !== legacyFinishHistorySql || history.params.length !== 9 ||
+			history.params[4] !== update.params[0] || typeof history.params[6] !== "string" ||
+			history.params[8] !== batch["scheduleId"] ||
+			receipt?.sql !== legacyFinishReceiptSql || receipt.params.length !== 4 ||
+			typeof receipt.params[0] !== "string" || typeof receipt.params[1] !== "string" ||
+			!/^[a-f0-9]{64}$/.test(receipt.params[1]) ||
+			receipt.params[2] !== batch["scheduleId"] || receipt.params[3] !== reservation.actorId ||
+			update.params[25] !== history.params[4] || update.params[30] !== reservation.actorId || update.params[31] !== receipt.params[0])
+			return invalid();
+		runtimeUuid(receipt.params[0]);
+	}
 	if(survey)validateSatisfactionEffects(statements,batch["surveyQuestions"] as {id:number;description:string}[],Number(batch["scheduleId"]));
 	statements.push(...extensions);
 	return {
@@ -557,6 +607,7 @@ function parseBatch(value: unknown): Batch {
 		...(finish ? { scheduleId: Number(batch["scheduleId"]) } : {}),
 		...(blockApprovalRequired !== undefined ? { blockApprovalRequired } : {}),
 		...(recordingCall ? { recordingCall } : {}),
+		...(reservation ? { reservation } : {}),
 		...(survey
 			? {
 					surveyQuestions: batch["surveyQuestions"] as {
@@ -571,6 +622,7 @@ function parseBatch(value: unknown): Batch {
 }
 
 function explicitBatchSchedule(batch: Batch): string | undefined {
+	if (batch.reservation) return batch.reservation.nextAt;
 	const update = batch.statements[0];
 	if (!update) return;
 	let value: unknown;
@@ -722,11 +774,11 @@ export function createTenantTransactionsRouter(
 				try {
 					const command = parseFinishV2(req.body);
 					const instance = req.params["instance"]!;
-					const result = await database().transaction(instance, command.operation, scheduleHolidayTables(instance, finishV2Tables, command.command.scheduleDate),
+					const result = await database().transaction(instance, command.operation, scheduleHolidayTables(instance, command.reservationId ? [...finishV2Tables, "fones_campanha_cli"] : finishV2Tables, command.command.scheduleDate),
 						async (tx) => {
 							try { return await finishTelephonyV2(tx, command, { afterFinish: afterTelephonyFinish }); }
 							catch(error) { if(error instanceof FinishV2Error) throw new TenantDatabaseError(`TENANT_${error.code}`); throw error; }
-						});
+						}, command.reservationId ? queueDestination(instance) : undefined);
 					return res.json({ data: result });
 				} catch (error) {
 					if (error instanceof FinishV2Error) return res.status(error.status).json({ code: `TENANT_${error.code}`, message: error.message, outcome: "NOT_COMMITTED" });
@@ -765,8 +817,13 @@ export function createTenantTransactionsRouter(
 			const result = await database().transaction(
 				instance,
 				batch.operation,
-				scheduleHolidayTables(instance, batch.tables, scheduledAt),
+				scheduleHolidayTables(instance, batch.reservation ? [...new Set([...batch.tables, "clientes", "parametros", "fones_campanha_cli"])] : batch.tables, scheduledAt),
 				async (tx) => {
+					let claim: QueueReservation | null = null;
+					let reservedSchedule: Record<string, any> | null = null;
+					let reservedClock: { started: string; finished: string } | undefined;
+					let reservedRuntime = false;
+					if (batch.reservation) await lockQueueActor(tx, batch.reservation.actorId);
 					if(batch.operation === "telephony.schedule.finish") {
 						const policyTable=await tx.execute<{ENGINE:string}[]>("SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='telephony_finish_policy'");
 						if(policyTable.length) {
@@ -845,8 +902,36 @@ export function createTenantTransactionsRouter(
 								"TENANT_TRANSACTION_AFFECTED_ROWS",
 							);
 					}
+					if (batch.reservation) {
+						const { actorId, id } = batch.reservation;
+						const [operationId, hash, scheduleId] = batch.statements[2]!.params;
+						const [saved] = await tx.execute<{ actor_id: number; schedule_id: number; request_hash: string }[]>(
+							"SELECT actor_id,schedule_id,request_hash FROM telephony_schedule_finishes WHERE operation_id=? FOR UPDATE",
+							[operationId],
+						);
+						if (saved) {
+							if (Number(saved.actor_id) !== actorId || Number(saved.schedule_id) !== scheduleId || saved.request_hash !== hash)
+								throw new TenantDatabaseError("TENANT_TELEPHONY_OPERATION_REUSED");
+							return batch.statements.map(statement => ({ affectedRows: statement.expectAffectedRows }));
+						}
+						await requireQueueStorage(tx, { write: true });
+						reservedRuntime = await reservationRuntimeEnabled(tx);
+						if (reservedRuntime) {
+							const state = await lockTelephonyOperator(tx, actorId);
+							if (state["active_call_id"]) throw new TenantDatabaseError("TENANT_TELEPHONY_CALL_ACTIVE");
+						}
+						claim = await lockQueueReservation(tx, actorId, batch.scheduleId!, id);
+						if (!claim || (batch.recordingCall && batch.recordingCall.id !== claim.call_id))
+							throw new TenantDatabaseError("TENANT_TELEPHONY_RESERVATION_CHANGED");
+						ensureQueueCallFinished(claim);
+						reservedSchedule = await lockReservedSchedule(tx, claim);
+						if (batch.statements[1]!.params[7] !== Number(reservedSchedule["CLIENTE"]))
+							throw new TenantDatabaseError("TENANT_TRANSACTION_INVALID_REQUEST");
+						reservedClock = await reservedFinishClock(tx, claim);
+					}
 					// Runtime events also lock the call before updating the schedule.
-					const recordingCall = batch.recordingCall && await lockLegacyRecordingCall(tx, batch.recordingCall, batch.scheduleId!)
+					const recordingCall = batch.recordingCall && !claim?.legacy_state &&
+						await lockLegacyRecordingCall(tx, batch.recordingCall, batch.scheduleId!)
 						? batch.recordingCall : undefined;
 					if (batch.operation === "telephony.schedule.finish") {
 						const locked = await tx.execute<unknown[]>(
@@ -1033,10 +1118,18 @@ export function createTenantTransactionsRouter(
 								);
 							parameters[3] = historyId;
 						}
-						const result = await tx.execute<{
-							affectedRows?: number;
-							insertId?: number;
-						}>(statement.sql, parameters);
+						if (reservedClock && reservedSchedule && statementIndex === 0) {
+							parameters[1] = reservedClock.finished.slice(0, 10);
+							parameters[4] = reservedClock.started;
+							parameters[5] = reservedClock.finished;
+							parameters[6] = queueAttemptPhone(reservedSchedule);
+							parameters[7] = reservedSchedule["AGENDA"] ?? null;
+						}
+						const result = claim && reservedClock && reservedSchedule && statementIndex === 1
+							? { affectedRows: 1, insertId: await closeQueueHistory(tx, claim, Number(reservedSchedule["CLIENTE"]),
+								reservedClock.started, reservedClock.finished, Number(parameters[4]), queueAttemptPhone(reservedSchedule),
+								String(parameters[6])) }
+							: await tx.execute<{ affectedRows?: number; insertId?: number }>(statement.sql, parameters);
 						if (
 							result?.affectedRows !==
 							statement.expectAffectedRows
@@ -1044,7 +1137,7 @@ export function createTenantTransactionsRouter(
 							throw new TenantDatabaseError(
 								"TENANT_TRANSACTION_AFFECTED_ROWS",
 							);
-						if ((batch.surveyQuestions || recordingCall) && statementIndex === 1) {
+						if ((claim || batch.surveyQuestions || recordingCall) && statementIndex === 1) {
 							if (
 								!Number.isSafeInteger(result.insertId) ||
 								Number(result.insertId) < 1 ||
@@ -1067,6 +1160,19 @@ export function createTenantTransactionsRouter(
 					}
 					if (batch.operation === "telephony.schedule.finish")
 						await applyFinalizationBlockRequest(tx, batch.scheduleId!, batch.blockApprovalRequired);
+					if (claim && reservedClock && reservedSchedule && batch.reservation && historyId) {
+						const successorScheduleId = await createReservedLegacySuccessor(
+							tx, batch.reservation, reservedSchedule, Number(batch.statements[1]!.params[4]), reservedClock.finished,
+						);
+						if (reservedRuntime) {
+							await afterTelephonyFinish(tx, {
+								actorId: batch.reservation.actorId, scheduleId: batch.scheduleId!,
+								...(claim.call_id && !claim.legacy_state ? { callId: claim.call_id } : {}),
+								successorScheduleId, finishedAt: reservedClock.finished, historyId,
+							});
+						}
+						await deleteQueueReservation(tx, claim);
+					}
 					if (recordingCall && historyId) await linkLegacyRecordingHistory(tx, recordingCall, batch.scheduleId!, historyId);
 					if (
 						batch.operation === "crm.customer.write" &&
@@ -1099,6 +1205,7 @@ export function createTenantTransactionsRouter(
 					}
 					return results;
 				},
+				batch.reservation ? queueDestination(instance) : undefined,
 			);
 			return res.json({ data: result });
 		} catch (error) {
@@ -1109,6 +1216,14 @@ export function createTenantTransactionsRouter(
 							"TENANT_TRANSACTION_FAILED",
 							"UNKNOWN",
 						);
+			if (safe.code.startsWith("TENANT_TELEPHONY_") && (
+				req.body?.operation === "telephony.runtime" || req.body?.reservationId
+			)) {
+				const status = safe.code.endsWith("_INVALID_REQUEST") ? 400
+					: safe.code.endsWith("_FORBIDDEN") ? 403
+					: /_(QUEUE_UNAVAILABLE|QUEUE_ORDER_MISSING|QUEUE_ORDER_INVALID|UNREVIEWED_TRIGGERS)$/.test(safe.code) ? 503 : 409;
+				return reject(status, safe.code, safe.outcome);
+			}
 			if (safe.code.startsWith("TENANT_OPERATIONAL_LOG_")) {
 				return reject(operationalLogErrorStatus(safe.code), safe.code, safe.outcome);
 			}

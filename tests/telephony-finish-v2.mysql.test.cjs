@@ -22,6 +22,7 @@ const ddl = [
 	`CREATE TABLE resultados(CODIGO INT PRIMARY KEY,NOME VARCHAR(30),TIPO VARCHAR(8),COD_ACAO INT,PROPOSTA VARCHAR(3),CANCELAPROPOSTA VARCHAR(3),PESQUISA_SATISFACAO CHAR(1),EVENDA VARCHAR(3),ECONTATO VARCHAR(3),FIDELIZARCOTACAO VARCHAR(3),QTDE_FIDELIZARCOTACAO INT,PRIORIDADE VARCHAR(3)) ENGINE=InnoDB`,
 	`CREATE TABLE parametros(CODIGO INT PRIMARY KEY,PERMITE_FINALIZAR_SEM_OBS CHAR(1),EXIGIR_FASE_CONTATO CHAR(1),EXIBIR_FASE_CONTATO CHAR(1),OCULTAR_ALTAPRIORIDADE CHAR(1),AGENDAMENTO_SUPERVISOR CHAR(1),FIDELIZACAO_ZERO CHAR(1),CARTEIRA_FIXA_OPERADOR CHAR(1),HABILITAR_CLIENTES_BLOQUEADOS CHAR(1),DIAS_LIMITE_AGENDAMENTO INT,BLOQ_LIMITE_AGENDAMENTO_DIA CHAR(1),LIMITE_AGENDAMENTO_DIA INT,VALIDA_AGENDAMENTOS CHAR(1),BLOQUEAR_AGENDAMENTO_FORA_PERIODO_RECOMPRA CHAR(1)) ENGINE=InnoDB`,
 	`CREATE TABLE historico_cli(CODIGO INT AUTO_INCREMENT PRIMARY KEY,CAMPANHA VARCHAR(30),ATIVO_RECEP VARCHAR(8),OPERADOR VARCHAR(35),DATAHORA_INICIO DATETIME,DATAHORA_FIM DATETIME,RESULTADO INT,TELEFONE VARCHAR(15),OBSERVACAO TEXT,CLIENTE INT,CC_CODIGO INT,CODIGO_FASE_CONTATO INT NULL) ENGINE=InnoDB`,
+	`CREATE TABLE fones_campanha_cli (CODIGO INT PRIMARY KEY, CLIENTE INT, FONE VARCHAR(12)) ENGINE=InnoDB`,
 	`CREATE TABLE fidelizacoes(CODIGO INT AUTO_INCREMENT PRIMARY KEY,cliente INT,cc_codigo INT,cod_origem INT,qtde_fidelizar INT,dt_criacao DATETIME,operador_criacao INT,KEY client_fid(cliente,CODIGO)) ENGINE=InnoDB`,
 	`CREATE TABLE transferencia_clientes(CODIGO INT PRIMARY KEY,DATA_HORA DATETIME) ENGINE=InnoDB`,
 	`CREATE TABLE transferencia_clientes_itens(CODIGO INT,CLIENTE INT) ENGINE=InnoDB`,
@@ -59,7 +60,7 @@ for (const port of ports)
 		try {
 			await conn.query(`USE \`${database}\``);
 			for (const sql of ddl) await conn.query(sql);
-			for (const file of ["20261113-telephony-runtime.sql"])
+			for (const file of ["20261113-telephony-runtime.sql", "20261210-telephony-delphi-reservations.sql"])
 				for (const statement of fs
 					.readFileSync(
 						path.join(__dirname, "../docs/sql", file),
@@ -70,7 +71,7 @@ for (const port of ports)
 					.filter((x) => x.trim()))
 					await conn.query(statement);
 			const finishDdl = fs.readFileSync(
-				path.join(
+				process.env.FINISH_V2_FIXTURE_DDL || path.join(
 					__dirname,
 					"../../customers-service/docs/sql/20261113-telephony-finish-v2.sql",
 				),
@@ -90,6 +91,7 @@ for (const port of ports)
 			};
 			const reset = async () => {
 				for (const table of [
+					"telephony_queue_reservations",
 					"telephony_finish_operations",
 					"campanhas_clientes",
 					"historico_cli",
@@ -163,6 +165,30 @@ for (const port of ports)
 					throw e;
 				}
 			};
+			await t.test("reserved public attempt closes existing history and replays after releasing ownership", async () => {
+				await reset();
+				const reservationId = randomUUID();
+				await conn.query("UPDATE campanhas_clientes SET CONCLUIDO='SIM',OPERADOR=0,OPERADOR_LIGACAO=7,FONE1=NULL,TELEFONE_LIGADO=NULL WHERE CODIGO=41");
+				await conn.query("INSERT INTO fones_campanha_cli VALUES(1,3,'51922223333'),(2,3,'51944445555')");
+				const [history] = await conn.query("INSERT INTO historico_cli (CLIENTE,CC_CODIGO,RESULTADO,DATAHORA_INICIO) VALUES(3,41,0,'2026-11-13 09:00:00')");
+				await conn.execute(`INSERT INTO telephony_queue_reservations
+					(schedule_id,operator_id,reservation_id,history_id,original_owner,original_concluded,branch,reserved_at)
+					VALUES (41,7,?,?,0,'NAO','q0',NOW())`, [reservationId, history.insertId]);
+				await assert.rejects(run({ ...input(), reservationId: randomUUID() }), { code: "TELEPHONY_FINISH_CHANGED" });
+				const command = { ...input(), reservationId };
+				const receipt = await run(command);
+				assert.equal(receipt.historyId, history.insertId);
+				assert.ok(receipt.successorScheduleId);
+				assert.deepEqual((await conn.execute("SELECT FONE1,FONE2 FROM campanhas_clientes WHERE CODIGO=?", [receipt.successorScheduleId]))[0],
+					[{ FONE1: "51922223333", FONE2: "51944445555" }]);
+				await conn.query("DELETE FROM fones_campanha_cli");
+				assert.deepEqual(await run(command), receipt);
+				assert.equal((await conn.query("SELECT COUNT(*) AS n FROM telephony_queue_reservations"))[0][0].n, 0);
+				assert.deepEqual((await conn.query("SELECT RESULTADO,TELEFONE,DATAHORA_FIM FROM historico_cli"))[0],
+					[{ RESULTADO: 9, TELEFONE: "", DATAHORA_FIM: "2026-11-13 10:00:00" }]);
+				assert.deepEqual((await conn.query("SELECT OPERADOR,OPERADOR_LIGACAO,CONCLUIDO,RESULTADO FROM campanhas_clientes WHERE CODIGO=41"))[0],
+					[{ OPERADOR: 0, OPERADOR_LIGACAO: 7, CONCLUIDO: "SIM", RESULTADO: 9 }]);
+			});
 			await t.test("holiday refusal rolls back explicit finish and preserves an applied receipt after the policy changes", async () => {
 				await reset();
 				await conn.query("ALTER TABLE parametros ADD COLUMN AGENDA_FERIADO VARCHAR(3) NULL");

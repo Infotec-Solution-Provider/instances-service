@@ -181,7 +181,9 @@ export class TenantDatabase {
 					operation === "crm.customer.write" ||
 					operation === "telephony.schedule.finish" ||
 					operation === "telephony.schedule.finish.v2" ||
-					operation === "telephony.runtime",
+					operation === "telephony.runtime" ||
+					operation === "telephony.queue",
+				operation === "telephony.queue",
 			);
 			outcome = "COMMITTED";
 			code = "OK";

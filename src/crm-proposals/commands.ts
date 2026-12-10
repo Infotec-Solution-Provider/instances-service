@@ -8,6 +8,7 @@ import {
 	createSql,
 	createEventSql,
 	finishCancelSql,
+	reservedFinishCancelSql,
 	proposalTables,
 } from "./sql";
 
@@ -166,6 +167,7 @@ export function checkProposalStatement(value: unknown, templates: string[]) {
 export function finishProposalStatements(
 	statements: unknown[],
 	scheduleId: number,
+	reservationActorId?: number,
 ) {
 	if (
 		statements.length < 2 ||
@@ -177,7 +179,7 @@ export function finishProposalStatements(
 	for (let i = 0; i < statements.length; i += 2) {
 		const mutation = checkProposalStatement(statements[i], [
 			createSql,
-			finishCancelSql,
+			reservationActorId === undefined ? finishCancelSql : reservedFinishCancelSql,
 		]);
 		const audit = checkProposalStatement(
 			statements[i + 1],
@@ -188,11 +190,13 @@ export function finishProposalStatements(
 				i !== 0 ||
 				mutation.params[0] !== scheduleId ||
 				mutation.params[2] !== scheduleId ||
-				audit.params[3] !== scheduleId
+				audit.params[3] !== scheduleId ||
+				(reservationActorId !== undefined && audit.params[2] !== reservationActorId)
 			)
 				return invalid();
 		} else if (
 			mutation.params[4] !== scheduleId ||
+			(reservationActorId !== undefined && mutation.params[5] !== reservationActorId) ||
 			audit.params[2] !== mutation.params[0] ||
 			audit.params[3] !== mutation.params[1] ||
 			audit.params[4] !== mutation.params[5] ||

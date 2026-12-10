@@ -44,6 +44,7 @@ export interface FinishV2Input {
 	operation: "telephony.schedule.finish.v2";
 	scheduleId: number;
 	actorId: number;
+	reservationId?: string;
 	command: FinishCommand;
 }
 export interface FinishV2Receipt {
@@ -98,6 +99,7 @@ type InputRecord = Record<
 	| "questions"
 	| "rating"
 	| "redialPhone"
+	| "reservationId"
 	| "resultId"
 	| "sale"
 	| "scheduleDate"
@@ -292,13 +294,14 @@ export function parseFinishCommand(value: unknown): FinishCommand {
 	return result;
 }
 export function parseFinishV2(value: unknown): FinishV2Input {
-	const b = record(value, ["operation", "scheduleId", "actorId", "command"]);
+	const b = record(value, ["operation", "scheduleId", "actorId", "command", "reservationId"]);
 	if (b["operation"] !== "telephony.schedule.finish.v2")
 		return refuse("Operação inválida.");
 	return {
 		operation: b.operation,
 		scheduleId: positive(b.scheduleId),
 		actorId: positive(b.actorId),
+		...(b["reservationId"] === undefined ? {} : { reservationId: uuid(b["reservationId"]) }),
 		command: parseFinishCommand(b.command),
 	};
 }

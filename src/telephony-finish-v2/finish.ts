@@ -2,6 +2,12 @@ import { createHash } from "node:crypto";
 import type { TenantTransaction } from "../tenant-database/transaction";
 import { requireHolidaySchedulingAllowed } from "../tenant-database/schedule-holiday";
 import { lockTelephonyOperator } from "../telephony-runtime/runtime";
+import { delphiCandidatePhones, type DelphiQueueCandidate } from "../telephony-runtime/delphi-queue";
+import {
+	closeQueueHistory, deleteQueueReservation, ensureQueueCallFinished,
+	lockQueueReservation, queueAttemptPhone, queueRedialOrder, queueSuccessorPhones,
+	requireQueueStorage, reservedScheduleMatches,
+} from "../telephony-runtime/queue-reservation-store";
 import {
 	nextLoyalty,
 	successorDate,
@@ -120,7 +126,7 @@ export interface FinishHooks {
 export function finishHash(input: FinishV2Input): string {
 	return createHash("sha256")
 		.update(
-			JSON.stringify([input.scheduleId, input.actorId, input.command]),
+			JSON.stringify([input.scheduleId, input.actorId, input.command, ...(input.reservationId ? [input.reservationId] : [])]),
 		)
 		.digest("hex");
 }
@@ -182,6 +188,18 @@ export async function finishTelephonyV2(
 			"TELEPHONY_FINISH_SCHEMA_UNREVIEWED",
 		);
 	await lockTelephonyOperator(tx, actorId);
+	const claim = input.reservationId
+		? await (async () => {
+				await requireQueueStorage(tx, { write: true });
+				const reservation = await lockQueueReservation(tx, actorId, scheduleId, input.reservationId);
+				if (!reservation) return conflict();
+				ensureQueueCallFinished(reservation);
+				if (!reservation.legacy_state && reservation.call_id !== (c.callId ?? null) ||
+					reservation.legacy_state && c.callId && reservation.call_id !== c.callId)
+					return conflict("A chamada não corresponde a este atendimento.");
+				return reservation;
+			})()
+		: null;
 	const initial = (
 		await tx.execute<Row[]>(
 			"SELECT CLIENTE FROM campanhas_clientes WHERE CODIGO=?",
@@ -195,7 +213,7 @@ export async function finishTelephonyV2(
 			[initial["CLIENTE"]],
 		)
 	)[0];
-	if (!customer) return conflict();
+	if (!customer || (claim && customer["ATIVO"] !== "SIM")) return conflict();
 	const schedules = await tx.execute<Row[]>(
 		"SELECT *,CAST(DT_AGENDAMENTO AS CHAR) AS scheduled_text,CAST(DATA_HORA_LIG AS CHAR) AS started_text FROM campanhas_clientes WHERE CLIENTE=? ORDER BY CODIGO LIMIT 2001 FOR UPDATE",
 		[customer["CODIGO"]],
@@ -209,8 +227,9 @@ export async function finishTelephonyV2(
 	const current = schedules.find((s) => Number(s["CODIGO"]) === scheduleId);
 	if (
 		!current ||
-		Number(current["OPERADOR"]) !== actorId ||
-		(current["CONCLUIDO"] !== "NAO" && current["CONCLUIDO"] !== null)
+		(claim ? !reservedScheduleMatches(claim, current) :
+			Number(current["OPERADOR"]) !== actorId ||
+			(current["CONCLUIDO"] !== "NAO" && current["CONCLUIDO"] !== null))
 	)
 		return conflict();
 	const result = (
@@ -263,6 +282,8 @@ export async function finishTelephonyV2(
 				? "Selecione o telefone para rediscar."
 				: "Este resultado não aceita telefone de rediscagem.",
 		);
+	if (claim && c.redialPhone && !delphiCandidatePhones(current as DelphiQueueCandidate).some(phone => phone.number === c.redialPhone))
+		return refuse("Selecione um telefone da agenda para rediscar.");
 	if ((action === 8) !== Boolean(c.delegateOperatorId))
 		return refuse(
 			action === 8
@@ -340,21 +361,22 @@ export async function finishTelephonyV2(
 		)
 	)[0];
 	if (!campaign) return conflict();
-	const phone = String(
+	const phone = claim ? queueAttemptPhone(current) : String(
 		current["TELEFONE_LIGADO"] ||
 			current["FONE1"] ||
 			current["FONE2"] ||
 			current["FONE3"] ||
 			"",
 	).trim();
-	if (!phone || phone.length > 15)
+	if ((!claim && !phone) || phone.length > 15)
 		return refuse("O telefone da chamada deve caber no histórico CRM.");
 	let started = sqlDate(current["started_text"]) || now;
-	if (c.callId) {
+	const runtimeCallId = claim?.legacy_state ? undefined : c.callId;
+	if (runtimeCallId) {
 		const call = (
 			await tx.execute<Row[]>(
 				"SELECT *,CAST(TIMESTAMPADD(SECOND,TIMESTAMPDIFF(SECOND,@inpulse_crm_utc_at,@inpulse_crm_transfer_at),COALESCE(sent_at,prepared_at)) AS CHAR) AS crmStarted FROM telephony_calls WHERE id=? FOR UPDATE",
-				[c.callId],
+				[runtimeCallId],
 			)
 		)[0];
 		if (
@@ -381,7 +403,8 @@ export async function finishTelephonyV2(
 		);
 	ack(
 		await tx.execute(
-			"UPDATE campanhas_clientes SET RESULTADO=?,DT_RESULTADO=?,CONCLUIDO='SIM',OPERADOR_LIGACAO=?,DATA_HORA_LIG=?,DATA_HORA_FIM=?,TELEFONE_LIGADO=? WHERE CODIGO=? AND OPERADOR=? AND (CONCLUIDO='NAO' OR CONCLUIDO IS NULL)",
+			"UPDATE campanhas_clientes SET RESULTADO=?,DT_RESULTADO=?,CONCLUIDO='SIM',OPERADOR_LIGACAO=?,DATA_HORA_LIG=?,DATA_HORA_FIM=?,TELEFONE_LIGADO=? WHERE CODIGO=? AND " +
+				(claim ? "OPERADOR_LIGACAO=? AND CONCLUIDO='SIM'" : "OPERADOR=? AND (CONCLUIDO='NAO' OR CONCLUIDO IS NULL)"),
 			[
 				c.resultId,
 				now.slice(0, 10),
@@ -394,7 +417,9 @@ export async function finishTelephonyV2(
 			],
 		),
 	);
-	const historyId = ack(
+	const historyId = claim
+		? await closeQueueHistory(tx, claim, Number(customer["CODIGO"]), started, now, c.resultId, phone, c.observation)
+		: ack(
 		await tx.execute(
 			"INSERT INTO historico_cli (CAMPANHA,ATIVO_RECEP,OPERADOR,DATAHORA_INICIO,DATAHORA_FIM,RESULTADO,TELEFONE,OBSERVACAO,CLIENTE,CC_CODIGO) VALUES (?,'ATIVO',?,?,?,?,?,?,?,?)",
 			[
@@ -489,7 +514,7 @@ export async function finishTelephonyV2(
 		const priority = enabled(result["PRIORIDADE"]) || Boolean(c.priority);
 		const agenda =
 			action === 1
-				? REDIAL_AGENDA
+				? claim && priority ? -200 : REDIAL_AGENDA
 				: action === 8
 					? -240
 					: priority
@@ -526,11 +551,16 @@ export async function finishTelephonyV2(
 		const phones =
 			action === 1
 				? [c.redialPhone!, "", ""]
-				: [
+				: claim
+					? await queueSuccessorPhones(tx, Number(customer["CODIGO"]), phone)
+					: [
 						current["FONE1"] || "",
 						current["FONE2"] || "",
 						current["FONE3"] || "",
 					];
+		const order = action !== 1 ? 0 : claim
+			? await queueRedialOrder(tx, phaseRequired)
+			: !enabled(params["EXIGIR_FASE_CONTATO"]) ? current["ORDEM"] ?? 0 : 0;
 		successorScheduleId = ack(
 			await tx.execute(
 				"INSERT INTO campanhas_clientes (CLIENTE,CAMPANHA,DT_AGENDAMENTO,CONCLUIDO,FONE1,FONE2,FONE3,DESC_FONE1,DESC_FONE2,DESC_FONE3,ORDEM,OPERADOR,OPERADOR_LIGACAO,AGENDA,FIDELIZA,DATA_HORA_LIG,DATA_HORA_FIM,DT_RESULTADO) VALUES (?,?,?,'NAO',?,?,?,?,?,?,?, ?,0,?,?,NULL,NULL,NULL)",
@@ -539,12 +569,10 @@ export async function finishTelephonyV2(
 					current["CAMPANHA"],
 					next,
 					...phones,
-					action === 1 ? null : (current["DESC_FONE1"] ?? null),
-					action === 1 ? null : (current["DESC_FONE2"] ?? null),
-					action === 1 ? null : (current["DESC_FONE3"] ?? null),
-					action === 1 && !enabled(params["EXIGIR_FASE_CONTATO"])
-						? (current["ORDEM"] ?? 0)
-						: 0,
+					action === 1 || claim ? null : (current["DESC_FONE1"] ?? null),
+					action === 1 || claim ? null : (current["DESC_FONE2"] ?? null),
+					action === 1 || claim ? null : (current["DESC_FONE3"] ?? null),
+					order,
 					ownerId,
 					agenda,
 					fid,
@@ -620,11 +648,12 @@ export async function finishTelephonyV2(
 			Number(latest["OPERADOR_CRIACAO"]) === actorId
 		)
 			await tx.execute(
-				"UPDATE campanhas_clientes SET OPERADOR=0,FIDELIZA=NULL WHERE CLIENTE=? AND CONCLUIDO='NAO' AND (AGENDA IS NULL OR AGENDA<>?)",
-				[customer["CODIGO"], REDIAL_AGENDA],
+				"UPDATE campanhas_clientes SET OPERADOR=0,FIDELIZA=NULL WHERE CLIENTE=? AND CONCLUIDO='NAO' AND (AGENDA IS NULL OR AGENDA<>?)" +
+					(claim && action === 1 && successorScheduleId ? " AND CODIGO<>?" : ""),
+				[customer["CODIGO"], REDIAL_AGENDA, ...(claim && action === 1 && successorScheduleId ? [successorScheduleId] : [])],
 			);
 	}
-	await recompose(tx, customer, result, params, actorId, now);
+	await recompose(tx, customer, result, params, actorId, now, claim && action === 1 ? successorScheduleId : null);
 	if (c.survey) {
 		ack(
 			await tx.execute(
@@ -660,11 +689,12 @@ export async function finishTelephonyV2(
 	await hooks.afterFinish?.(tx, {
 		actorId,
 		scheduleId,
-		...(c.callId ? { callId: c.callId } : {}),
+		...(runtimeCallId ? { callId: runtimeCallId } : {}),
 		successorScheduleId,
 		finishedAt: now,
 		historyId,
 	});
+	if (claim) await deleteQueueReservation(tx, claim);
 	ack(
 		await tx.execute(
 			"INSERT INTO telephony_finish_operations (operation_id,actor_id,schedule_id,request_hash,result_json,created_at) VALUES (?,?,?,?,?,UTC_TIMESTAMP())",
@@ -837,7 +867,7 @@ async function loyaltyEffects(
 		);
 	return effect;
 }
-async function successorOwner(
+export async function successorOwner(
 	tx: TenantTransaction,
 	customer: Row,
 	_current: Row,
@@ -892,13 +922,15 @@ async function recompose(
 	params: Row,
 	actorId: number,
 	now: string,
+	protectedScheduleId: number | null = null,
 ) {
 	const cid = customer["CODIGO"];
 	const guard =
-		`cc.CLIENTE=? AND cc.CONCLUIDO='NAO' AND cc.OPERADOR<>-2 AND cc.AGENDA NOT IN (-250,-260,-270,-240,${REDIAL_AGENDA}) AND ca.TIPO<>'ATIVOS'`;
+		`cc.CLIENTE=? AND cc.CONCLUIDO='NAO' AND cc.OPERADOR<>-2 AND cc.AGENDA NOT IN (-250,-260,-270,-240,${REDIAL_AGENDA}) AND ca.TIPO<>'ATIVOS'`
+		+ (protectedScheduleId ? " AND cc.CODIGO<>?" : "");
 	const before = await tx.execute<Row[]>(
 		`SELECT cc.CODIGO,cc.OPERADOR,cc.FIDELIZA FROM campanhas_clientes cc INNER JOIN campanhas ca ON ca.CODIGO=cc.CAMPANHA WHERE ${guard} ORDER BY cc.CODIGO FOR UPDATE`,
-		[cid],
+		[cid, ...(protectedScheduleId ? [protectedScheduleId] : [])],
 	);
 	if (enabled(params["CARTEIRA_FIXA_OPERADOR"])) {
 		const ids = before
@@ -968,7 +1000,7 @@ async function recompose(
 		[owner, fid["ATIVO"], ...ids],
 	);
 }
-async function validateSchedule(
+export async function validateSchedule(
 	tx: TenantTransaction,
 	params: Row,
 	customer: Row,

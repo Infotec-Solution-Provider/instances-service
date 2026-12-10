@@ -17,6 +17,13 @@ export const runtimeTables = [
 ];
 export const runtimeActions = [
 	"status",
+	"preview",
+	"currentReservation",
+	"reserve",
+	"release",
+	"legacyStart",
+	"legacyStatus",
+	"legacyEnd",
 	"prepare",
 	"event",
 	"get",

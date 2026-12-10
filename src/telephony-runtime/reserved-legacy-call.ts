@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import type { TenantTransaction } from "../tenant-database/transaction";
 import { fail, integer, text, uuid } from "./contract";
 import {
-  lockQueueActor, lockQueueReservation, lockReservedSchedule, queueStorage, reservationRuntimeEnabled,
+  lockQueueActor, lockQueueReservation, lockQueueSchedule, lockReservedSchedule, queueStorage,
+  reservationRuntimeEnabled, reservedScheduleMatches,
 } from "./queue-reservation-store";
 
 type LegacyAction = "legacyStart" | "legacyStatus" | "legacyEnd";
@@ -21,10 +22,10 @@ export async function executeReservedLegacyCall(tx: TenantTransaction, actor: nu
   if (action !== "legacyStatus" && await reservationRuntimeEnabled(tx)) return fail("INVALID_STATE");
   const claim = await lockQueueReservation(tx, actor, scheduleId, reserveId);
   if (!claim) return fail("RESERVATION_CHANGED");
-  const schedule = await lockReservedSchedule(tx, claim);
   const callId = action === "legacyStatus" ? claim.call_id : uuid(input["callId"]);
   let created = false;
   if (action === "legacyStart") {
+    const schedule = await lockReservedSchedule(tx, claim);
     const number = text(input["number"], 12), dialedNumber = text(input["dialedNumber"], 32);
     if (!/^\d{10,12}$/.test(number) || !/^\+?[0-9*#]{1,32}$/.test(dialedNumber) ||
         ![1, 2, 3].some(slot => String(schedule["FONE" + slot] ?? "").replace(/\D/g, "") === number)) return fail("INVALID_REQUEST");
@@ -47,14 +48,18 @@ export async function executeReservedLegacyCall(tx: TenantTransaction, actor: nu
     if (state !== "failed" && state !== "ended" && state !== "answered") return fail("INVALID_REQUEST");
     if (claim.legacy_state !== "ended" && claim.legacy_state !== "failed") {
       const reason = text(input["errorReason"], 255, true);
-      if (state !== "answered") await tx.execute("UPDATE campanhas_clientes SET DATA_HORA_FIM=GREATEST(DATA_HORA_LIG,@inpulse_crm_transfer_at) WHERE CODIGO=?", [scheduleId]);
+      if (state !== "answered") {
+        const schedule = await lockQueueSchedule(tx, scheduleId);
+        if (reservedScheduleMatches(claim, schedule ?? undefined))
+          await tx.execute("UPDATE campanhas_clientes SET DATA_HORA_FIM=GREATEST(DATA_HORA_LIG,@inpulse_crm_transfer_at) WHERE CODIGO=?", [scheduleId]);
+      }
       await tx.execute(`UPDATE ${reservations} SET legacy_state=?,legacy_error=? WHERE reservation_id=?`, [state, reason || null, reserveId]);
     }
   }
   const [status] = await tx.execute<Row[]>(`SELECT r.call_id AS callId,r.schedule_id AS scheduleId,COALESCE(r.legacy_state,'idle') AS state,
     IF(r.call_id IS NULL,NULL,DATE_FORMAT(TIMESTAMPADD(SECOND,TIMESTAMPDIFF(SECOND,@inpulse_crm_transfer_at,@inpulse_crm_utc_at),cc.DATA_HORA_LIG),'%Y-%m-%dT%H:%i:%sZ')) AS startedAt,
     IF(r.legacy_state IN ('ended','failed'),DATE_FORMAT(TIMESTAMPADD(SECOND,TIMESTAMPDIFF(SECOND,@inpulse_crm_transfer_at,@inpulse_crm_utc_at),cc.DATA_HORA_FIM),'%Y-%m-%dT%H:%i:%sZ'),NULL) AS endedAt,
-    cc.TELEFONE_LIGADO AS dialedPhone,r.legacy_error AS errorReason FROM ${reservations} r JOIN campanhas_clientes cc ON cc.CODIGO=r.schedule_id WHERE r.reservation_id=? AND r.operator_id=?`, [reserveId, actor]);
+    cc.TELEFONE_LIGADO AS dialedPhone,r.legacy_error AS errorReason FROM ${reservations} r LEFT JOIN campanhas_clientes cc ON cc.CODIGO=r.schedule_id WHERE r.reservation_id=? AND r.operator_id=?`, [reserveId, actor]);
   if (!status) return fail("RESERVATION_CHANGED");
   return action === "legacyStart" ? { ...status, created, dialedNumber: input["dialedNumber"] } : status;
 }

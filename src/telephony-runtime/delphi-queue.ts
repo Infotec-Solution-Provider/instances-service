@@ -218,7 +218,7 @@ export async function selectDelphiQueueCandidate(
 }
 
 export async function loadDelphiQueueSchedule(tx: TenantTransaction, actorId: number, scheduleId: number) {
-  const sql = `${rowProjection} WHERE cc.CODIGO = ? AND cc.OPERADOR_LIGACAO = ? LIMIT 1`;
+  const sql = `${rowProjection} WHERE cc.CODIGO = ? AND cc.OPERADOR_LIGACAO = ? AND c_.ATIVO = 'SIM' LIMIT 1`;
   const [row] = await tx.execute<DelphiQueueCandidate[]>(sql, [integer(scheduleId), integer(actorId)]);
   return { row: row ?? null, statements: [{ purpose: "details" as const, sql }] };
 }

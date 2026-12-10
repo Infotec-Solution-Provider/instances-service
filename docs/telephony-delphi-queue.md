@@ -21,3 +21,11 @@ A consulta de `prioridade_campanha` ocorre depois da escolha da agenda, como no 
 As opções de discagem usam os três telefones gravados na agenda, em ordem. A validação considera 10 a 12 dígitos após normalizar a apresentação. A descrição vem da agenda ou da posição correspondente no cadastro quando a descrição da agenda estiver nula. A rediscagem `-100` é gerada por `uFinaliza.pas:1655` com o número escolhido no primeiro telefone. Ela participa de `q1` conforme a ordenação configurada.
 
 O retorno registra somente as instruções parametrizadas percorridas durante a seleção. Para validar a compatibilidade SQL, execute `npm run build` e `node --test tests/telephony-delphi-queue.test.cjs`. A variável `DELPHI_QUEUE_MYSQL_PORTS` aceita portas de instâncias descartáveis locais.
+
+## Reserva e finalização
+
+A operação assinada `telephony.runtime` usa `reserve` para selecionar e reservar uma agenda. A transação registra o operador da ligação, preserva o responsável da carteira e abre ou reaproveita uma tentativa em `historico_cli`. Outra aba do mesmo operador recupera a reserva existente. O identificador da operação permite repetir a mesma consulta mesmo depois da liberação, sem avançar de novo.
+
+`currentReservation` retoma o atendimento do operador e `preview` consulta a seleção sem criar reserva. A próxima ligação automática usa o identificador do recibo do atendimento concluído e exclui o agendamento encerrado. A reserva requer `telephony_queue_reservations` e `telephony_queue_operations` em InnoDB. Somente em Infotec homolog, com destino fixado no CRM compartilhado, as tabelas têm prefixo `homolog_p03_`.
+
+A finalização encerra o histórico aberto e libera a reserva no mesmo commit. Quando há retorno, cria uma agenda sucessora baseada no horário civil e no cadastro de telefones vigente no CRM. A reserva reconhece alterações externas à sessão e recupera casos obsoletos na próxima consulta com uma nova operação. Para reclassificar tentativas perdidas do cliente como `-10`, o Web exige fim registrado e preserva outras reservas em andamento.

@@ -21,6 +21,7 @@ export async function runTenantTransaction<T>(
 	callback: (transaction: TenantTransaction) => Promise<T>,
 	repeatableRead = false,
 	captureCrmCivilTime = false,
+	readCommitted = false,
 ): Promise<T> {
 	let open = true,
 		busy = false,
@@ -182,6 +183,8 @@ export async function runTenantTransaction<T>(
 				await control(
 					"SET TRANSACTION ISOLATION LEVEL REPEATABLE READ",
 				);
+			else if (readCommitted)
+				await control("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
 			await control("START TRANSACTION");
 			begun = true;
 			// Hold metadata locks through COMMIT so engine/schema cannot change after validation.
