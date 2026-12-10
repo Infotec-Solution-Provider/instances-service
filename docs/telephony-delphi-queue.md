@@ -20,7 +20,9 @@ A consulta de `prioridade_campanha` ocorre depois da escolha da agenda, como no 
 
 As opções de discagem usam os três telefones gravados na agenda, em ordem. A validação considera 10 a 12 dígitos após normalizar a apresentação. A descrição vem da agenda ou da posição correspondente no cadastro quando a descrição da agenda estiver nula. A rediscagem `-100` é gerada por `uFinaliza.pas:1655` com o número escolhido no primeiro telefone. Ela participa de `q1` conforme a ordenação configurada.
 
-O retorno registra somente as instruções parametrizadas percorridas durante a seleção. Para validar a compatibilidade SQL, execute `npm run build` e `node --test tests/telephony-delphi-queue.test.cjs`. A variável `DELPHI_QUEUE_MYSQL_PORTS` aceita portas de instâncias descartáveis locais.
+O retorno do comando interno assinado lista as instruções da consulta em ordem de execução. Cada item contém o SQL parametrizado e os valores vinculados em `params`, na ordem dos marcadores. A seleção, a consulta da agenda reservada e as operações de reserva já registradas nessa trilha usam o mesmo formato.
+
+Para validar a compatibilidade SQL, execute `npm run build` e `node --test tests/telephony-delphi-queue.test.cjs`. A variável `DELPHI_QUEUE_MYSQL_PORTS` aceita portas de instâncias descartáveis locais.
 
 ## Reserva e finalização
 

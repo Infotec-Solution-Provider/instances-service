@@ -1,6 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { randomUUID, createHmac } = require("node:crypto");
+const { AsyncLocalStorage } = require("node:async_hooks");
 const { readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const express = require("express");
@@ -58,7 +59,7 @@ VALUES (20,1,1,0,99,'SIM',0,NOW()-INTERVAL 2 HOUR,NOW()-INTERVAL 1 HOUR),
        (21,1,1,0,99,'SIM',0,NOW()-INTERVAL 1 MINUTE,NULL);
 `;
 
-async function signedFinish(server, secret, body) {
+async function signedCommand(server, secret, body) {
   const path = "/api/instances/fixture/transactions";
   const json = JSON.stringify(body), now = String(Date.now()), nonce = randomUUID();
   const signature = createHmac("sha256", secret).update([now, nonce, path, json].join("\n")).digest("hex");
@@ -81,16 +82,44 @@ for (const port of ports) test(`claim, replay e finalização de reserva no MySQ
     await admin.query(`USE \`${database}\``);
     await admin.query(ddl);
     await admin.query(readFileSync(join(__dirname, "../docs/sql/20261210-telephony-delphi-reservations.sql"), "utf8"));
+    const traces = new AsyncLocalStorage();
+    const recordedPool = (...args) => {
+      const pool = createTenantMysqlPool(...args);
+      return {
+        end: () => pool.end(),
+        acquire: async () => {
+          const connection = await pool.acquire();
+          return {
+            ...connection,
+            async execute(sql, params) {
+              const result = await connection.execute(sql, params);
+              traces.getStore()?.push({ sql, params: [...params] });
+              return result;
+            },
+          };
+        },
+      };
+    };
     db = new TenantDatabase(async tenant => ({ tenant, ...config, database }), {
       ...tenantDatabaseConfig({}), transactionMs: 10000, maxStatements: 200,
-    }, createTenantMysqlPool);
-    const command = (action, actorId, input = {}) => runRuntime(db, "fixture", {
-      operation: "telephony.runtime", actorId, action, input,
-    });
+    }, recordedPool);
+    const command = async (action, actorId, input = {}) => {
+      const executed = [];
+      const result = await traces.run(executed, () => runRuntime(db, "fixture", {
+        operation: "telephony.runtime", actorId, action, input,
+      }));
+      if (result?.templates) {
+        const sqlIncluded = new Set(result.templates.map(statement => statement.sql));
+        assert.deepEqual(result.templates.map(({ sql, params }) => ({ sql, params })),
+          executed.filter(statement => sqlIncluded.has(statement.sql)));
+      }
+      return result;
+    };
     await admin.query("UPDATE parametros SET ORDERBY=NULL");
     const blocked = await command("reserve", 7, { operationId: randomUUID() });
     assert.equal(blocked.blockedCode, "TENANT_TELEPHONY_QUEUE_ORDER_MISSING");
     assert.deepEqual(blocked.templates.map(item => item.purpose), ["ordering"]);
+    assert.deepEqual(blocked.templates[0].params, [7]);
     await admin.query("UPDATE parametros SET ORDERBY='cc.ordem'");
     assert.equal((await command("preview", 7)).schedule.CODIGO, 41);
     assert.equal((await command("currentReservation", 7)).schedule, null);
@@ -101,6 +130,14 @@ for (const port of ports) test(`claim, replay e finalização de reserva no MySQ
     assert.deepEqual([left.schedule.CODIGO, right.schedule.CODIGO].sort(), [41, 42]);
     assert.equal(left.schedule.OPERADOR, 0);
     assert.equal(left.schedule.OPERADOR_LIGACAO, 7);
+    const reservationUpdate = left.templates.find(statement => statement.sql.startsWith("UPDATE campanhas_clientes SET CONCLUIDO"));
+    const reserveHistory = left.templates.find(statement => statement.sql.startsWith("INSERT INTO historico_cli"));
+    const reserveJournal = left.templates.find(statement => statement.sql.startsWith("INSERT INTO telephony_queue_reservations"));
+    assert.deepEqual(reservationUpdate.params, [7, left.schedule.CODIGO, "NAO", 0, 0, null]);
+    assert.deepEqual(reserveHistory.params, ["Campanha", "op7", null, left.schedule.CLIENTE, left.schedule.CODIGO]);
+    assert.deepEqual(reserveJournal.params.slice(0, 3), [left.schedule.CODIGO, 7, left.reservationId]);
+    assert.deepEqual(left.templates.at(-1).params, [left.schedule.CODIGO, 7]);
+    assert.equal(left.templates.some(statement => statement.sql.includes("request_hash")), false);
     assert.equal((await command("reserve", 7, { operationId: op7 })).reservationId, left.reservationId);
     const [tabA, tabB] = await Promise.all([
       command("reserve", 7, { operationId: randomUUID() }), command("reserve", 7, { operationId: randomUUID() }),
@@ -124,6 +161,13 @@ for (const port of ports) test(`claim, replay e finalização de reserva no MySQ
     server = app.listen(0, "127.0.0.1");
     await new Promise(resolve => server.once("listening", resolve));
     const scheduleId = left.schedule.CODIGO, operationId = randomUUID();
+    const signedReservation = await signedCommand(server, secret, {
+      operation: "telephony.runtime", action: "currentReservation", actorId: 7, input: {},
+    });
+    assert.equal(signedReservation.status, 200);
+    assert.equal(signedReservation.body.data.reservationId, left.reservationId);
+    assert.deepEqual(signedReservation.body.data.templates.map(({ purpose, params }) => ({ purpose, params })),
+      [{ purpose: "details", params: [scheduleId, 7] }]);
     const [history] = (await admin.query("SELECT CODIGO FROM historico_cli"))[0];
     const [[snapshot]] = await admin.execute("SELECT * FROM campanhas_clientes WHERE CODIGO=?", [scheduleId]);
     const body = {
@@ -139,9 +183,9 @@ for (const port of ports) test(`claim, replay e finalização de reserva no MySQ
         { sql: legacyFinishReceiptSql, params: [operationId, "a".repeat(64), scheduleId, 7] },
       ].map(statement => ({ ...statement, expectAffectedRows: 1 })),
     };
-    const response = await signedFinish(server, secret, body);
+    const response = await signedCommand(server, secret, body);
     assert.equal(response.status, 200, JSON.stringify(response.body));
-    assert.deepEqual(await signedFinish(server, secret, body), response);
+    assert.deepEqual(await signedCommand(server, secret, body), response);
     assert.equal((await command("currentReservation", 7)).schedule, null);
     assert.equal((await command("reserve", 7, { operationId: op7 })).schedule, null);
     const [[closed]] = await admin.query("SELECT CODIGO,RESULTADO,YEAR(DATAHORA_FIM) AS finishedYear FROM historico_cli");

@@ -30,6 +30,29 @@ test("as opções de discagem vêm somente das três posições gravadas no agen
   ]);
 });
 
+test("a trilha de seleção mantém os mesmos binds na ordem da execução", async () => {
+  const referenceAt = "2026-12-10 09:00:00";
+  const executed = [];
+  const candidate = { CODIGO: 41, CAMPANHA: 9, ESTADO: "RS" };
+  const tx = {
+    tenant: "fixture",
+    execute: async (sql, params) => {
+      executed.push({ sql, params: [...params] });
+      if (sql.includes("settings.ORDERBY")) return [{ referenceAt, ORDERBY: "cc.ordem", hasStatePriority: 1 }];
+      if (sql.includes("FROM prioridade_campanha")) return [{ ESTADO: "RS" }];
+      return [candidate];
+    },
+  };
+  const result = await selectDelphiQueueCandidate(tx, 7, { finishedId: 17, excludedIds: [18, 19] });
+  assert.equal(result.candidate.row, candidate);
+  assert.deepEqual(result.candidate.blockedStates, ["RS"]);
+  assert.deepEqual(result.statements.map(item => item.purpose), ["ordering", "candidate", "candidate"]);
+  assert.deepEqual(result.statements.map(item => item.params), [[7], [18, 19, 17, 7], [9, referenceAt, referenceAt]]);
+  assert.deepEqual(result.statements.map(({ sql, params }) => ({ sql, params })), executed);
+  const current = await loadDelphiQueueSchedule(tx, 7, 41);
+  assert.deepEqual(current.statements, [{ ...executed.at(-1), purpose: "details", params: [41, 7] }]);
+});
+
 const schema = [
   `CREATE TABLE parametros (CODIGO INT PRIMARY KEY, ORDERBY TEXT, SEQUENCIADEORDENACAO VARCHAR(200),
     ORDENACAO_APENAS_CIDADE CHAR(1), FUSO_HORARIO CHAR(1)) ENGINE=InnoDB`,
@@ -141,6 +164,8 @@ async function checkDatabase(port) {
     const rep = await selectDelphiQueueCandidate(tx, 7, { finishedId: 10 });
     assert.equal(rep.candidate?.row.CODIGO, 60);
     assert.deepEqual(rep.candidate?.blockedStates, ["RS"]);
+    assert.deepEqual(rep.statements[1].params, [7]);
+    assert.match(rep.statements[1].sql, /LIGA_REPRESENTANTE_DIAS AS days/);
     assert.deepEqual(delphiCandidatePhones(rep.candidate.row), [{ slot: 1, number: "5133334444", label: "" }]);
     await connection.query("UPDATE prioridade_campanha SET ESTADO='SP'");
     assert.deepEqual((await selectDelphiQueueCandidate(tx, 7, { finishedId: 10 })).candidate?.blockedStates, []);
@@ -154,6 +179,7 @@ async function checkDatabase(port) {
       assert(error instanceof DelphiQueueSelectionError);
       assert.equal(error.code, "TENANT_TELEPHONY_QUEUE_ORDER_MISSING");
       assert.deepEqual(error.statements.map(statement => statement.purpose), ["ordering"]);
+      assert.deepEqual(error.statements[0].params, [7]);
       return true;
     });
   } finally {

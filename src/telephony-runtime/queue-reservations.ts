@@ -3,6 +3,7 @@ import type { TenantDatabase } from "../tenant-database/tenant-database";
 import type { TenantTransaction } from "../tenant-database/transaction";
 import { fail, integer, uuid, type RuntimeCommand } from "./contract";
 import { DelphiQueueSelectionError, loadDelphiQueueSchedule, selectDelphiQueueCandidate } from "./delphi-queue";
+import { executeQueueStatement, type QueueSqlStatement } from "./queue-sql-trace";
 import { executeReservedLegacyCall } from "./reserved-legacy-call";
 import {
 	deleteQueueReservation, ensureQueueCallFinished, lockQueueActor, lockQueueReservation, lockQueueSchedule,
@@ -11,7 +12,6 @@ import {
 } from "./queue-reservation-store";
 
 type Row = Record<string, any>;
-type Template = { purpose: "ordering" | "candidate" | "details"; sql: string };
 type OperatorLock = (tx: TenantTransaction, actorId: number) => Promise<Row>;
 export const queueActions = [
 	"preview", "currentReservation", "reserve", "release", "legacyStart", "legacyStatus", "legacyEnd",
@@ -19,13 +19,13 @@ export const queueActions = [
 
 const candidateTables = ["operadores", "clientes", "campanhas_clientes", "campanhas", "parametros"];
 const claimTables = [...candidateTables, "historico_cli"];
-const empty = (templates: Template[] = []) => ({ schedule: null, templates });
+const empty = (templates: QueueSqlStatement[] = []) => ({ schedule: null, templates });
 
-function blocked(templates: Template[], blockedCode: string) {
+function blocked(templates: QueueSqlStatement[], blockedCode: string) {
 	return { ...empty(templates), blockedCode };
 }
 
-function orderBlocked(error: unknown, templates: Template[] = []) {
+function orderBlocked(error: unknown, templates: QueueSqlStatement[] = []) {
 	if (!(error instanceof DelphiQueueSelectionError) ||
 		!["TENANT_TELEPHONY_QUEUE_ORDER_MISSING", "TENANT_TELEPHONY_QUEUE_ORDER_INVALID"].includes(error.code))
 		throw error;
@@ -36,7 +36,7 @@ function only(input: Record<string, unknown>, names: string[]) {
 	if (Object.keys(input).some(name => !names.includes(name))) return fail("INVALID_REQUEST");
 }
 
-async function findCurrent(tx: TenantTransaction, actorId: number, claim: QueueReservation | null, templates: Template[] = []) {
+async function findCurrent(tx: TenantTransaction, actorId: number, claim: QueueReservation | null, templates: QueueSqlStatement[] = []) {
 	if (!claim) return empty(templates);
 	const result = await loadDelphiQueueSchedule(tx, actorId, claim.schedule_id);
 	templates.push(...result.statements);
@@ -90,23 +90,21 @@ function safeText(value: unknown, limit: number, fallback: string) {
 }
 
 async function openAttempt(
-	tx: TenantTransaction, actor: Row, schedule: Row, branch: QueueReservation["branch"], templates: Template[],
+	tx: TenantTransaction, actor: Row, schedule: Row, branch: QueueReservation["branch"], templates: QueueSqlStatement[],
 ) {
 	if (branch === "q7") {
 		const read = `SELECT CODIGO FROM historico_cli WHERE CC_CODIGO=? AND CLIENTE=?
 		 AND ATIVO_RECEP='ATIVO' AND COALESCE(RESULTADO,0)=0
 		 AND OPERADOR IN (?,?) ORDER BY CODIGO DESC LIMIT 1 FOR UPDATE`;
-		templates.push({ purpose: "details", sql: read });
-		const [existing] = await tx.execute<{ CODIGO: number }[]>(
-			read, [schedule["CODIGO"], schedule["CLIENTE"], actor["LOGIN"], actor["NOME"]],
+		const [existing] = await executeQueueStatement<{ CODIGO: number }[]>(
+			tx, templates, "details", read, [schedule["CODIGO"], schedule["CLIENTE"], actor["LOGIN"], actor["NOME"]],
 		);
 		if (existing) return { historyId: existing.CODIGO, created: 0 };
 	}
 	const sql = `INSERT INTO historico_cli
 	 (CAMPANHA,ATIVO_RECEP,OPERADOR,DATAHORA_INICIO,DATAHORA_FIM,RESULTADO,TELEFONE,OBSERVACAO,CLIENTE,CC_CODIGO)
 	 VALUES (?,'ATIVO',?,COALESCE(?,@inpulse_crm_transfer_at),NULL,0,NULL,'',?,?)`;
-	templates.push({ purpose: "details", sql });
-	const result = await tx.execute<{ insertId: number; affectedRows: number }>(sql, [
+	const result = await executeQueueStatement<{ insertId: number; affectedRows: number }>(tx, templates, "details", sql, [
 		safeText(schedule["CAMPANHA_NOME"], 30, String(schedule["CAMPANHA"])),
 		safeText(actor["LOGIN"] || actor["NOME"], 35, String(actor["CODIGO"])),
 		branch === "q7" && schedule["DATA_HORA_LIG"] && !String(schedule["DATA_HORA_LIG"]).startsWith("0000")
@@ -125,34 +123,31 @@ async function legacyMutationReview(tx: TenantTransaction) {
 	if (triggers.length) return fail("UNREVIEWED_TRIGGERS");
 }
 
-async function markInterruptedAttempts(tx: TenantTransaction, candidate: Row, templates: Template[]) {
+async function markInterruptedAttempts(tx: TenantTransaction, candidate: Row, templates: QueueSqlStatement[]) {
 	const pending = "SELECT CODIGO FROM campanhas_clientes WHERE CLIENTE=? AND CODIGO<>? AND CONCLUIDO='NAO' LIMIT 1";
-	templates.push({ purpose: "details", sql: pending });
-	if (!(await tx.execute<unknown[]>(pending, [candidate["CLIENTE"], candidate["CODIGO"]])).length) return;
+	const args = [candidate["CLIENTE"], candidate["CODIGO"]];
+	if (!(await executeQueueStatement<unknown[]>(tx, templates, "details", pending, args)).length) return;
 	const sql = `UPDATE campanhas_clientes AS older
 	 LEFT JOIN ${queueStorage(tx.tenant).reservations} AS active_claim ON active_claim.schedule_id=older.CODIGO
 	 SET older.DT_RESULTADO=DATE(older.DATA_HORA_LIG),older.RESULTADO=-10
 	 WHERE older.CLIENTE=? AND older.CODIGO<>? AND older.CONCLUIDO='SIM' AND older.RESULTADO=0
 	   AND older.DATA_HORA_LIG>='1000-01-01' AND older.DATA_HORA_FIM>=older.DATA_HORA_LIG
 	   AND older.DATA_HORA_FIM<=@inpulse_crm_transfer_at AND active_claim.schedule_id IS NULL`;
-	templates.push({ purpose: "details", sql });
-	await tx.execute(sql, [candidate["CLIENTE"], candidate["CODIGO"]]);
+	await executeQueueStatement(tx, templates, "details", sql, args);
 }
 
-async function clearStaleClaim(tx: TenantTransaction, claim: QueueReservation, templates: Template[]) {
+async function clearStaleClaim(tx: TenantTransaction, claim: QueueReservation, templates: QueueSqlStatement[]) {
 	ensureQueueCallFinished(claim);
 	const row = await lockQueueSchedule(tx, claim.schedule_id, true);
 	if (claim.created_history && !claim.call_id && claim.branch !== "q7") {
 		const sql = "DELETE FROM historico_cli WHERE CODIGO=? AND CC_CODIGO=? AND RESULTADO=0 AND DATAHORA_FIM IS NULL";
-		templates.push({ purpose: "details", sql });
-		await tx.execute(sql, [claim.history_id, claim.schedule_id]);
+		await executeQueueStatement(tx, templates, "details", sql, [claim.history_id, claim.schedule_id]);
 	} else {
 		const sql = `UPDATE historico_cli SET DATAHORA_FIM=COALESCE(DATAHORA_FIM,?),RESULTADO=?
 		 WHERE CODIGO=? AND CC_CODIGO=? AND COALESCE(RESULTADO,0)=0`;
 		const end = row?.["DATA_HORA_FIM"];
 		const result = Number(row?.["RESULTADO"]);
-		templates.push({ purpose: "details", sql });
-		await tx.execute(sql, [typeof end === "string" && end >= "1000-01-01" ? end : null,
+		await executeQueueStatement(tx, templates, "details", sql, [typeof end === "string" && end >= "1000-01-01" ? end : null,
 			result || -10, claim.history_id, claim.schedule_id]);
 	}
 	await deleteQueueReservation(tx, claim);
@@ -195,7 +190,7 @@ async function reserve(
 	}
 	if (finishedId) await requireFinishReceipt(tx, actorId, operationId, finishedId);
 	if (state?.["active_call_id"]) return fail("CALL_ACTIVE");
-	const templates: Template[] = [];
+	const templates: QueueSqlStatement[] = [];
 	if (current) {
 		if (state && !["available", "pending"].includes(String(state["state"]))) return fail("PAUSED");
 		const view = await findCurrent(tx, actorId, current, templates);
@@ -231,8 +226,7 @@ async function reserve(
 		const update = `UPDATE campanhas_clientes SET CONCLUIDO='SIM',OPERADOR_LIGACAO=?
 		 WHERE CODIGO=? AND CONCLUIDO=? AND OPERADOR <=> ? AND OPERADOR_LIGACAO <=> ? AND RESULTADO <=> ?`;
 		if (branch !== "q7") {
-			templates.push({ purpose: "details", sql: update });
-			const ack = await tx.execute<{ affectedRows: number }>(update, [actorId, id, snapshot["CONCLUIDO"],
+			const ack = await executeQueueStatement<{ affectedRows: number }>(tx, templates, "details", update, [actorId, id, snapshot["CONCLUIDO"],
 				snapshot["OPERADOR"], snapshot["OPERADOR_LIGACAO"], snapshot["RESULTADO"]]);
 			if (ack.affectedRows !== 1) return fail("RESERVATION_CHANGED");
 		}
@@ -241,8 +235,7 @@ async function reserve(
 		 (schedule_id,operator_id,reservation_id,history_id,created_history,original_owner,original_concluded,
 		  original_operator_call,original_result,branch,reserved_at)
 		 VALUES (?,?,?,?,?,?,?,?,?,?,UTC_TIMESTAMP())`;
-		templates.push({ purpose: "details", sql: insert });
-		await tx.execute(insert, [id, actorId, reservationId, historyId, created, snapshot["OPERADOR"],
+		await executeQueueStatement(tx, templates, "details", insert, [id, actorId, reservationId, historyId, created, snapshot["OPERADOR"],
 			snapshot["CONCLUIDO"], snapshot["OPERADOR_LIGACAO"], snapshot["RESULTADO"], branch]);
 		await markInterruptedAttempts(tx, snapshot, templates);
 		await writeOperation(tx, operationId, actorId, hash, { reservationId });

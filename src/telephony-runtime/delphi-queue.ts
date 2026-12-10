@@ -2,14 +2,14 @@ import type { TenantTransaction } from "../tenant-database/transaction";
 import { TenantDatabaseError } from "../tenant-database/error";
 import { fail, integer } from "./contract";
 import { compileDelphiQueueOrder } from "./delphi-queue-order";
+import { executeQueueStatement, type QueueSqlParam, type QueueSqlStatement } from "./queue-sql-trace";
 
 type DelphiQueueStage = "q7" | "q-1" | "q0" | "q1" | "q2";
 export type DelphiQueueBranch = DelphiQueueStage | "redial";
-type Sql = { sql: string; params: unknown[] };
-type Statement = { purpose: "ordering" | "candidate"; sql: string };
+type Sql = { sql: string; params: QueueSqlParam[] };
 
 export class DelphiQueueSelectionError extends TenantDatabaseError {
-  constructor(code: string, public readonly statements: Statement[]) {
+  constructor(code: string, public readonly statements: QueueSqlStatement[]) {
     super(code);
   }
 }
@@ -41,7 +41,7 @@ export interface DelphiQueueSelection {
     row: DelphiQueueCandidate;
     blockedStates: readonly string[];
   } | null;
-  statements: Statement[];
+  statements: QueueSqlStatement[];
 }
 
 interface QueueOptions {
@@ -114,8 +114,8 @@ function string(value: unknown): string {
 
 function candidateQuery(actorId: number, config: QueueConfig, phase: DelphiQueueStage, exclusions: readonly number[]): Sql {
   const conditions = ["c_.ATIVO = 'SIM'"];
-  const params: unknown[] = [];
-  function where(condition: string, ...values: unknown[]) {
+  const params: QueueSqlParam[] = [];
+  function where(condition: string, ...values: QueueSqlParam[]) {
     conditions.push(condition);
     params.push(...values);
   }
@@ -168,10 +168,9 @@ export async function selectDelphiQueueCandidate(
   options: QueueOptions = {},
 ): Promise<DelphiQueueSelection> {
   integer(actorId);
-  const statements: Statement[] = [];
-  function read<T>(purpose: Statement["purpose"], statement: string, params: unknown[]) {
-    statements.push({ purpose, sql: statement });
-    return tx.execute<T>(statement, params);
+  const statements: QueueSqlStatement[] = [];
+  function read<T>(purpose: "ordering" | "candidate", statement: string, params: QueueSqlParam[]) {
+    return executeQueueStatement<T>(tx, statements, purpose, statement, params);
   }
   const [row] = await read<Record<string, unknown>[]>("ordering", configurationSql, [actorId]);
   if (!row) return { candidate: null, statements };
@@ -219,8 +218,11 @@ export async function selectDelphiQueueCandidate(
 
 export async function loadDelphiQueueSchedule(tx: TenantTransaction, actorId: number, scheduleId: number) {
   const sql = `${rowProjection} WHERE cc.CODIGO = ? AND cc.OPERADOR_LIGACAO = ? AND c_.ATIVO = 'SIM' LIMIT 1`;
-  const [row] = await tx.execute<DelphiQueueCandidate[]>(sql, [integer(scheduleId), integer(actorId)]);
-  return { row: row ?? null, statements: [{ purpose: "details" as const, sql }] };
+  const statements: QueueSqlStatement[] = [];
+  const [row] = await executeQueueStatement<DelphiQueueCandidate[]>(
+    tx, statements, "details", sql, [integer(scheduleId), integer(actorId)],
+  );
+  return { row: row ?? null, statements };
 }
 
 export function delphiCandidatePhones(row: DelphiQueueCandidate) {
