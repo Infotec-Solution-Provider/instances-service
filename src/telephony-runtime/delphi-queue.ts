@@ -3,6 +3,7 @@ import { TenantDatabaseError } from "../tenant-database/error";
 import { fail, integer } from "./contract";
 import { compileDelphiQueueOrder } from "./delphi-queue-order";
 import { executeQueueStatement, type DelphiQueueFile, type QueueSqlParam, type QueueSqlStatement } from "./queue-sql-trace";
+import { lockQueueSchedule } from "./queue-reservation-store";
 
 type DelphiQueueStage = "q7" | "q-1" | "q0" | "q1" | "q2";
 export type DelphiQueueBranch = DelphiQueueStage | "redial";
@@ -58,6 +59,17 @@ interface QueueConfig {
   hasStatePriority: boolean;
 }
 
+interface AcquiredCandidate {
+  branch: DelphiQueueBranch;
+  row: DelphiQueueCandidate;
+  blockedStates: readonly string[];
+  originalConcluded: "NAO" | "SIM";
+  originalOperatorCall: number | null;
+}
+
+// Integer schedule IDs leave this range free to encode a NULL original call operator.
+const nullOperatorOffset = 2147483648;
+
 const phases: readonly DelphiQueueStage[] = ["q7", "q-1", "q0", "q1", "q2"];
 const rereadFiles: Partial<Record<DelphiQueueBranch, DelphiQueueFile>> = {
   "q-1": "q1_3.txt",
@@ -72,17 +84,21 @@ export function delphiSelectionFile(branch: DelphiQueueBranch): DelphiQueueFile 
 }
 const priorities = "-200,-102,-250,-240,-245,-260,-270,-280";
 const crmClock = "COALESCE(@inpulse_crm_transfer_at, NOW())";
+const queueJoins = `FROM campanhas_clientes cc
+JOIN clientes c_ ON c_.CODIGO = cc.CLIENTE
+JOIN campanhas c ON c.CODIGO = cc.CAMPANHA`;
 const rowProjection = `SELECT cc.*, c.NOME AS CAMPANHA_NOME,
   assigned.NOME AS OPERADOR_NOME, calling.NOME AS OPERADOR_LIGACAO_NOME,
   c_.RAZAO AS CLIENTE_RAZAO, c_.FANTASIA AS CLIENTE_FANTASIA, c_.CIDADE AS CIDADE, c_.ESTADO AS ESTADO,
   COALESCE(cc.DESC_FONE1, c_.DESC_FONE1) AS DELPHI_DESC_FONE1,
   COALESCE(cc.DESC_FONE2, c_.DESC_FONE2) AS DELPHI_DESC_FONE2,
   COALESCE(cc.DESC_FONE3, c_.DESC_FONE3) AS DELPHI_DESC_FONE3
-FROM campanhas_clientes cc
-JOIN clientes c_ ON c_.CODIGO = cc.CLIENTE
-JOIN campanhas c ON c.CODIGO = cc.CAMPANHA
+${queueJoins}
 LEFT JOIN operadores assigned ON assigned.CODIGO = cc.OPERADOR
 LEFT JOIN operadores calling ON calling.CODIGO = cc.OPERADOR_LIGACAO`;
+const claimProjection = `SELECT cc.CODIGO,cc.CLIENTE,cc.CAMPANHA,cc.OPERADOR,cc.OPERADOR_LIGACAO,
+  cc.RESULTADO,cc.DT_AGENDAMENTO,cc.AGENDA,cc.ORDEM,cc.FONE1,cc.FONE2,cc.FONE3
+${queueJoins}`;
 
 const noExclusions = `NOT EXISTS (SELECT 1 FROM excecoes_cidade ec WHERE ec.CIDADE = c_.CIDADE)
   AND NOT EXISTS (SELECT 1 FROM excecoes_estado ee WHERE ee.ESTADO = c_.ESTADO)
@@ -123,7 +139,10 @@ function string(value: unknown): string {
   return typeof value === "string" ? value : Buffer.isBuffer(value) ? value.toString("utf8") : "";
 }
 
-function candidateQuery(actorId: number, config: QueueConfig, phase: DelphiQueueStage, exclusions: readonly number[]): Sql {
+function candidateQuery(
+  actorId: number, config: QueueConfig, phase: DelphiQueueStage, exclusions: readonly number[],
+  projection = rowProjection,
+): Sql {
   const conditions = ["c_.ATIVO = 'SIM'"];
   const params: QueueSqlParam[] = [];
   function where(condition: string, ...values: QueueSqlParam[]) {
@@ -165,7 +184,7 @@ function candidateQuery(actorId: number, config: QueueConfig, phase: DelphiQueue
   }
   const order = phase === "q7" ? "cc.CODIGO DESC" : config.order;
   return {
-    sql: `${rowProjection}
+    sql: `${projection}
 WHERE ${conditions.join("\n  AND ")}
 ORDER BY ${order}
 ${phase === "q2" ? "LIMIT 1 OFFSET 1" : "LIMIT 1"}`,
@@ -173,18 +192,13 @@ ${phase === "q2" ? "LIMIT 1 OFFSET 1" : "LIMIT 1"}`,
   };
 }
 
-export async function selectDelphiQueueCandidate(
+async function readQueueConfig(
   tx: TenantTransaction,
   actorId: number,
-  options: QueueOptions = {},
-): Promise<DelphiQueueSelection> {
-  integer(actorId);
-  const statements: QueueSqlStatement[] = [];
-  function read<T>(purpose: "ordering" | "candidate", statement: string, params: QueueSqlParam[]) {
-    return executeQueueStatement<T>(tx, statements, purpose, statement, params);
-  }
-  const [row] = await read<Record<string, unknown>[]>("ordering", configurationSql, [actorId]);
-  if (!row) return { candidate: null, statements };
+  statements: QueueSqlStatement[],
+): Promise<QueueConfig | null> {
+  const [row] = await executeQueueStatement<Record<string, unknown>[]>(tx, statements, "ordering", configurationSql, [actorId]);
+  if (!row) return null;
   const referenceAt = string(row["referenceAt"]);
   if (!referenceAt) return fail("QUEUE_CONFIGURATION_UNAVAILABLE");
   let order: string;
@@ -198,33 +212,130 @@ export async function selectDelphiQueueCandidate(
   }
   const representative = string(row["LIGA_REPRESENTANTE"]) === "SIM";
   const representativeDays = representative && Number(row["hasRepresentativeDays"]) === 1
-    ? Number((await read<Array<{ days: number }>>(
-        "ordering", "SELECT LIGA_REPRESENTANTE_DIAS AS days FROM operadores WHERE CODIGO = ? LIMIT 1", [actorId],
+    ? Number((await executeQueueStatement<Array<{ days: number }>>(
+        tx, statements, "ordering", "SELECT LIGA_REPRESENTANTE_DIAS AS days FROM operadores WHERE CODIGO = ? LIMIT 1", [actorId],
       ))[0]?.days ?? 0)
     : 0;
-  const config = {
+  return {
     referenceAt, order, representative, representativeDays,
     timeZoneByState: string(row["FUSO_HORARIO"]) === "S",
     hasStatePriority: Number(row["hasStatePriority"]) === 1,
   };
-  const exclusions = [...new Set((options.excludedIds ?? []).map(id => integer(id)!))];
-  if (options.finishedId !== undefined) exclusions.push(integer(options.finishedId)!);
+}
+
+function excludedSchedules(options: QueueOptions) {
+  const ids = [...(options.excludedIds ?? []), ...(options.finishedId === undefined ? [] : [options.finishedId])];
+  return [...new Set(ids.map(id => integer(id)!))];
+}
+
+async function blockedStates(
+  tx: TenantTransaction, statements: QueueSqlStatement[], config: QueueConfig, row: DelphiQueueCandidate,
+) {
+  if (!config.hasStatePriority) return [];
+  const activeStates = (await executeQueueStatement<Array<{ ESTADO: unknown }>>(
+    tx, statements, "candidate",
+    `SELECT DISTINCT ESTADO FROM prioridade_campanha
+      WHERE COD_CAMPANHA = ? AND ATIVO = 'SIM' AND HORAINI <= TIME(?) AND HORAFIM >= TIME(?)
+      ORDER BY ESTADO LIMIT 50`, [row.CAMPANHA, config.referenceAt, config.referenceAt],
+  )).map(state => string(state.ESTADO).trim().toUpperCase());
+  return activeStates.includes(string(row.ESTADO).trim().toUpperCase()) ? activeStates : [];
+}
+
+function branchForRow(stage: DelphiQueueStage, row: DelphiQueueCandidate): DelphiQueueBranch {
+  return stage === "q1" && Number(row.AGENDA) === -100 ? "redial" : stage;
+}
+
+export async function selectDelphiQueueCandidate(
+  tx: TenantTransaction, actorId: number, options: QueueOptions = {},
+): Promise<DelphiQueueSelection> {
+  integer(actorId);
+  const statements: QueueSqlStatement[] = [];
+  const config = await readQueueConfig(tx, actorId, statements);
+  if (!config) return { candidate: null, statements };
+  const exclusions = excludedSchedules(options);
   for (const stage of phases) {
     const { sql, params } = candidateQuery(actorId, config, stage, exclusions);
     const [row] = await executeQueueStatement<DelphiQueueCandidate[]>(tx, statements, "candidate", sql, params, delphiSelectionFile(stage));
     if (!row) continue;
-    const branch = stage === "q1" && Number(row.AGENDA) === -100 ? "redial" : stage;
-    const activeStates = config.hasStatePriority
-      ? (await read<Array<{ ESTADO: unknown }>>("candidate",
-          `SELECT DISTINCT ESTADO FROM prioridade_campanha
-            WHERE COD_CAMPANHA = ? AND ATIVO = 'SIM' AND HORAINI <= TIME(?) AND HORAFIM >= TIME(?)
-            ORDER BY ESTADO LIMIT 50`, [row.CAMPANHA, config.referenceAt, config.referenceAt],
-        )).map(state => string(state.ESTADO).trim().toUpperCase())
-      : [];
-    const blockedStates = activeStates.includes(string(row.ESTADO).trim().toUpperCase()) ? activeStates : [];
-    return { candidate: { branch, row, blockedStates }, statements };
+    const branch = branchForRow(stage, row);
+    return { candidate: { branch, row, blockedStates: await blockedStates(tx, statements, config, row) }, statements };
   }
   return { candidate: null, statements };
+}
+
+function sameRecoverySnapshot(current: Record<string, unknown>, candidate: DelphiQueueCandidate) {
+  return (["CODIGO", "CLIENTE", "CAMPANHA", "OPERADOR", "OPERADOR_LIGACAO", "CONCLUIDO", "RESULTADO",
+    "DT_AGENDAMENTO", "AGENDA", "FONE1", "FONE2", "FONE3"] as const).every(
+    key => String(current[key] ?? "") === String(candidate[key] ?? ""),
+  );
+}
+
+export async function acquireDelphiQueueCandidate(
+  tx: TenantTransaction, actorId: number, statements: QueueSqlStatement[], options: QueueOptions = {},
+): Promise<AcquiredCandidate | null> {
+  const config = await readQueueConfig(tx, actorId, statements);
+  if (!config) return null;
+  const exclusions = excludedSchedules(options);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const { sql, params } = candidateQuery(actorId, config, "q7", exclusions);
+    const [recovery] = await executeQueueStatement<DelphiQueueCandidate[]>(tx, statements, "candidate", sql, params, "q7.txt");
+    if (!recovery) break;
+    const id = integer(Number(recovery.CODIGO))!;
+    const locked = await lockQueueSchedule(tx, id);
+    if (locked && sameRecoverySnapshot(locked, recovery)) {
+      return { branch: "q7", row: recovery, originalConcluded: "SIM",
+        originalOperatorCall: actorId, blockedStates: await blockedStates(tx, statements, config, recovery) };
+    }
+    if (attempt === 2) return fail("QUEUE_BUSY");
+    exclusions.push(id);
+  }
+  for (const stage of phases) {
+    if (stage === "q7") continue;
+    const { sql: candidate, params: selectionParams } = candidateQuery(actorId, config, stage, exclusions, claimProjection);
+    // LIMIT materializes the chosen snapshot. Join the customer before taking the schedule lock.
+    // LAST_INSERT_ID(expr) reports the chosen ID and original zero/NULL in this UPDATE's OK packet.
+    const sql = `UPDATE (
+${candidate}
+) AS chosen
+STRAIGHT_JOIN clientes AS current_customer ON current_customer.CODIGO = chosen.CLIENTE AND current_customer.ATIVO = 'SIM'
+STRAIGHT_JOIN campanhas_clientes AS current_schedule ON current_schedule.CODIGO = chosen.CODIGO
+SET current_schedule.CONCLUIDO = 'SIM',
+    current_schedule.OPERADOR_LIGACAO = IF(
+      LAST_INSERT_ID(chosen.CODIGO + ${nullOperatorOffset} * (chosen.OPERADOR_LIGACAO IS NULL)) > 0,
+      ?, current_schedule.OPERADOR_LIGACAO)
+WHERE current_schedule.CONCLUIDO = 'NAO'
+  AND current_schedule.CLIENTE = chosen.CLIENTE
+  AND current_schedule.CAMPANHA = chosen.CAMPANHA
+  AND current_schedule.OPERADOR <=> chosen.OPERADOR
+  AND current_schedule.OPERADOR_LIGACAO <=> chosen.OPERADOR_LIGACAO
+  AND current_schedule.RESULTADO <=> chosen.RESULTADO
+  AND current_schedule.DT_AGENDAMENTO <=> chosen.DT_AGENDAMENTO
+  AND current_schedule.AGENDA <=> chosen.AGENDA
+  AND current_schedule.ORDEM <=> chosen.ORDEM
+  AND BINARY current_schedule.FONE1 <=> BINARY chosen.FONE1
+  AND BINARY current_schedule.FONE2 <=> BINARY chosen.FONE2
+  AND BINARY current_schedule.FONE3 <=> BINARY chosen.FONE3`;
+    const params = [...selectionParams, actorId];
+    const ack = await tx.execute<{ affectedRows: number; insertId: number | string }>(sql, params);
+    const matched = ack.affectedRows;
+    if (matched !== 0 && matched !== 1) return fail("RESERVATION_CHANGED");
+    statements.push({ purpose: "candidate", sql, params, delphiFile: delphiSelectionFile(stage),
+      reservesSchedule: true, matchedSchedules: matched });
+    if (matched === 0) continue;
+    const encoded = Number(ack.insertId);
+    if (!Number.isSafeInteger(encoded) || encoded < 1 || encoded >= 2 * nullOperatorOffset)
+      return fail("RESERVATION_CHANGED");
+    const originallyNull = encoded >= nullOperatorOffset;
+    const id = integer(originallyNull ? encoded - nullOperatorOffset : encoded)!;
+    const selected = await loadDelphiQueueSchedule(tx, actorId, id, stage);
+    statements.push(...selected.statements);
+    const row = selected.row;
+    if (!row || row.CONCLUIDO !== "SIM" || Number(row.OPERADOR_LIGACAO) !== actorId)
+      return fail("RESERVATION_CHANGED");
+    return { branch: branchForRow(stage, row), row, originalConcluded: "NAO",
+      originalOperatorCall: originallyNull ? null : 0, blockedStates: await blockedStates(tx, statements, config, row) };
+  }
+  return null;
 }
 
 export async function loadDelphiQueueSchedule(

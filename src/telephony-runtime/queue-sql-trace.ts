@@ -8,6 +8,8 @@ export interface QueueSqlStatement {
 	sql: string;
 	params: QueueSqlParam[];
 	delphiFile?: DelphiQueueFile;
+	reservesSchedule?: true;
+	matchedSchedules?: 0 | 1;
 }
 
 /** Record only SQL selected for the queue consultation, with the binds it actually used. */

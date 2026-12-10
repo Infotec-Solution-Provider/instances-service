@@ -41,6 +41,7 @@ CREATE TABLE excecoes_estado (ESTADO CHAR(2)) ENGINE=InnoDB;
 CREATE TABLE excecoes (COD_ERP VARCHAR(12)) ENGINE=InnoDB;
 CREATE TABLE excecoes_segmentos (SEGMENTO INT) ENGINE=InnoDB;
 CREATE TABLE bloqueia_operador (BLOQUEADO INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE TABLE prioridade_campanha (COD_CAMPANHA INT, ESTADO CHAR(2), ATIVO CHAR(3), HORAINI TIME, HORAFIM TIME) ENGINE=InnoDB;
 CREATE TABLE resultados (CODIGO INT PRIMARY KEY, COD_ACAO INT, PROPOSTA CHAR(3), CANCELAPROPOSTA CHAR(3), PESQUISA_SATISFACAO CHAR(1)) ENGINE=InnoDB;
 CREATE TABLE fones_campanha_cli (CODIGO INT PRIMARY KEY, CLIENTE INT, FONE VARCHAR(12)) ENGINE=InnoDB;
 CREATE TABLE telephony_schedule_finishes (operation_id CHAR(36) PRIMARY KEY, request_hash CHAR(64),
@@ -83,6 +84,7 @@ for (const port of ports) test(`claim, replay e finalização de reserva no MySQ
     await admin.query(ddl);
     await admin.query(readFileSync(join(__dirname, "../docs/sql/20261210-telephony-delphi-reservations.sql"), "utf8"));
     const traces = new AsyncLocalStorage();
+    let observeSql;
     const recordedPool = (...args) => {
       const pool = createTenantMysqlPool(...args);
       return {
@@ -92,6 +94,7 @@ for (const port of ports) test(`claim, replay e finalização de reserva no MySQ
           return {
             ...connection,
             async execute(sql, params) {
+              observeSql?.(sql);
               const result = await connection.execute(sql, params);
               traces.getStore()?.push({ sql, params: [...params] });
               return result;
@@ -124,26 +127,49 @@ for (const port of ports) test(`claim, replay e finalização de reserva no MySQ
     assert.equal((await command("preview", 7)).schedule.CODIGO, 41);
     assert.equal((await command("currentReservation", 7)).schedule, null);
     const op7 = randomUUID(), op8 = randomUUID();
+    await admin.query("INSERT INTO prioridade_campanha VALUES (1,'RS','SIM','00:00:00','23:59:59')");
+    const restricted = await command("reserve", 7, { operationId: op7 });
+    assert.equal(restricted.blockedCode, "TENANT_TELEPHONY_QUEUE_TIME_RESTRICTED");
+    assert.equal(restricted.schedule, null);
+    assert.deepEqual(restricted.templates.filter(statement => statement.reservesSchedule)
+      .map(({ delphiFile, matchedSchedules }) => [delphiFile, matchedSchedules]), [["q-1.txt", 0], ["q0.txt", 1]]);
+    assert.equal(restricted.templates.at(-1).purpose, "candidate");
+    assert.match(restricted.templates.at(-1).sql, /FROM prioridade_campanha/);
+    assert.deepEqual((await admin.query("SELECT CONCLUIDO,OPERADOR_LIGACAO FROM campanhas_clientes WHERE CODIGO=41"))[0],
+      [{ CONCLUIDO: "NAO", OPERADOR_LIGACAO: 0 }]);
+    assert.deepEqual((await admin.query(`SELECT
+      (SELECT COUNT(*) FROM historico_cli) AS history,
+      (SELECT COUNT(*) FROM telephony_queue_reservations) AS claims,
+      (SELECT COUNT(*) FROM telephony_queue_operations) AS operations`))[0],
+      [{ history: 0, claims: 0, operations: 0 }]);
+    await admin.query("DELETE FROM prioridade_campanha");
     const [left, right] = await Promise.all([
       command("reserve", 7, { operationId: op7 }), command("reserve", 8, { operationId: op8 }),
     ]);
     assert.deepEqual([left.schedule.CODIGO, right.schedule.CODIGO].sort(), [41, 42]);
     assert.equal(left.schedule.OPERADOR, 0);
     assert.equal(left.schedule.OPERADOR_LIGACAO, 7);
-    const reservationUpdate = left.templates.find(statement => statement.sql.startsWith("UPDATE campanhas_clientes SET CONCLUIDO"));
+    const reservationUpdate = left.templates.find(statement => statement.reservesSchedule && statement.matchedSchedules === 1);
     const reserveHistory = left.templates.find(statement => statement.sql.startsWith("INSERT INTO historico_cli"));
     const reserveJournal = left.templates.find(statement => statement.sql.startsWith("INSERT INTO telephony_queue_reservations"));
-    assert.deepEqual(reservationUpdate.params, [7, left.schedule.CODIGO, "NAO", 0, 0, null]);
+    assert.match(reservationUpdate.sql, /^UPDATE \(\s*SELECT cc\.CODIGO,/);
+    assert.match(reservationUpdate.sql, /STRAIGHT_JOIN clientes[\s\S]+STRAIGHT_JOIN campanhas_clientes/);
+    assert.equal(reservationUpdate.params.at(-1), 7);
     assert.deepEqual(reserveHistory.params, ["Campanha", "op7", null, left.schedule.CLIENTE, left.schedule.CODIGO]);
     assert.deepEqual(reserveJournal.params.slice(0, 3), [left.schedule.CODIGO, 7, left.reservationId]);
-    assert.deepEqual(left.templates.at(-1).params, [left.schedule.CODIGO, 7]);
-    const winningAttempt = left.templates.slice(left.templates.findLastIndex(statement => statement.purpose === "ordering"));
-    assert.deepEqual(winningAttempt.flatMap(statement => statement.delphiFile ?? []), ["q7.txt", "q-1.txt", "q0.txt", "q1_4.txt"]);
+    const reread = left.templates.find(statement => statement.delphiFile === "q1_4.txt");
+    assert.deepEqual(reread.params, [left.schedule.CODIGO, 7]);
+    assert.deepEqual(left.templates.flatMap(statement => statement.delphiFile ?? []), ["q7.txt", "q-1.txt", "q0.txt", "q1_4.txt"]);
+    assert.deepEqual(left.templates.filter(statement => statement.reservesSchedule)
+      .map(({ delphiFile, matchedSchedules }) => [delphiFile, matchedSchedules]), [["q-1.txt", 0], ["q0.txt", 1]]);
+    assert.equal(left.templates.filter(statement => /^SELECT cc\.\*, c\.NOME/.test(statement.sql)).length, 2);
     assert.equal(reservationUpdate.delphiFile, "q0.txt");
-    assert.equal(winningAttempt.filter(statement => statement.purpose === "candidate").at(-1).delphiFile, undefined);
+    assert.equal(reservationUpdate.purpose, "candidate");
     assert.equal(reserveHistory.delphiFile, undefined);
-    assert.ok(left.templates.indexOf(reservationUpdate) < left.templates.indexOf(reserveHistory));
-    assert.equal(left.templates.at(-1).purpose, "details");
+    assert.ok(left.templates.indexOf(reservationUpdate) < left.templates.indexOf(reread));
+    assert.ok(left.templates.indexOf(reread) < left.templates.indexOf(reserveHistory));
+    assert.equal(reread.purpose, "details");
+    assert.equal((await admin.query("SELECT COUNT(*) AS total FROM telephony_queue_operations WHERE actor_id=0"))[0][0].total, 0);
     assert.equal(left.templates.some(statement => statement.sql.includes("request_hash")), false);
     const replay = await command("reserve", 7, { operationId: op7 });
     assert.equal(replay.reservationId, left.reservationId);
@@ -245,6 +271,71 @@ for (const port of ports) test(`claim, replay e finalização de reserva no MySQ
     assert.equal((await admin.execute("SELECT state FROM telephony_calls WHERE id=?", [callId]))[0][0].state, "ended");
     assert.equal((await admin.query("SELECT active_call_id FROM telephony_operator_state WHERE operator_id=7"))[0][0].active_call_id, null);
     assert.equal((await admin.execute("SELECT RESULTADO,DATA_HORA_FIM FROM campanhas_clientes WHERE CODIGO=?", [durable.schedule.CODIGO]))[0][0].DATA_HORA_FIM, null);
+
+    // q2 reserves only its second candidate and returns the exact previously null call operator on release.
+    await admin.query(`DELETE FROM telephony_queue_reservations; DELETE FROM campanhas_clientes;
+      INSERT INTO campanhas_clientes
+      (CODIGO,CLIENTE,CAMPANHA,OPERADOR,OPERADOR_LIGACAO,CONCLUIDO,RESULTADO,DT_AGENDAMENTO,AGENDA,ORDEM,FONE1)
+      VALUES(101,1,1,0,0,'NAO',NULL,NOW()-INTERVAL 1 HOUR,0,1,'51911112222'),
+        (102,2,1,0,NULL,'NAO',77,NOW()-INTERVAL 1 HOUR,0,2,'51922223333')`);
+    const q2 = await command("reserve", 7, { operationId: randomUUID() });
+    assert.equal(q2.branch, "q2");
+    assert.equal(q2.schedule.CODIGO, 102);
+    assert.deepEqual(q2.templates.filter(statement => statement.reservesSchedule)
+      .map(({ delphiFile, matchedSchedules }) => [delphiFile, matchedSchedules]),
+      [["q-1.txt", 0], ["q0.txt", 0], ["q1.txt", 0], ["q2.txt", 1]]);
+    assert.match(q2.templates.find(statement => statement.delphiFile === "q2.txt").sql, /LIMIT 1 OFFSET 1/);
+    assert.deepEqual(q2.templates.find(statement => statement.delphiFile === "q1_2.txt").params, [102, 7]);
+    await command("release", 7, { operationId: randomUUID(), reservationId: q2.reservationId });
+    assert.deepEqual((await admin.query("SELECT CONCLUIDO,OPERADOR,OPERADOR_LIGACAO,RESULTADO FROM campanhas_clientes WHERE CODIGO=102"))[0],
+      [{ CONCLUIDO: "NAO", OPERADOR: 0, OPERADOR_LIGACAO: null, RESULTADO: 77 }]);
+    await admin.query(`UPDATE campanhas_clientes SET CONCLUIDO='SIM',OPERADOR_LIGACAO=7,RESULTADO=0,DATA_HORA_LIG=NOW()
+      WHERE CODIGO=102`);
+    const q7 = await command("reserve", 7, { operationId: randomUUID() });
+    assert.equal(q7.branch, "q7");
+    assert.equal(q7.schedule.CODIGO, 102);
+    assert.deepEqual(q7.templates.flatMap(statement => statement.delphiFile ?? []), ["q7.txt"]);
+    assert.match(q7.templates.find(statement => statement.delphiFile === "q7.txt").sql, /^SELECT/);
+    assert.equal(q7.templates.some(statement => statement.reservesSchedule), false);
+    assert.equal((await admin.query("SELECT COUNT(*) AS total FROM telephony_queue_operations WHERE actor_id=0"))[0][0].total, 0);
+    await command("release", 7, { operationId: randomUUID(), reservationId: q7.reservationId });
+    await admin.query(`UPDATE campanhas_clientes SET RESULTADO=9 WHERE CODIGO=102;
+      UPDATE campanhas_clientes SET OPERADOR=7,AGENDA=-100 WHERE CODIGO=101;
+      INSERT INTO bloqueia_operador VALUES (0)`);
+    const redial = await command("reserve", 7, { operationId: randomUUID() });
+    assert.equal(redial.branch, "redial");
+    assert.equal(redial.schedule.CODIGO, 101);
+    assert.deepEqual(redial.templates.filter(statement => statement.reservesSchedule)
+      .map(({ delphiFile, matchedSchedules }) => [delphiFile, matchedSchedules]),
+      [["q-1.txt", 0], ["q0.txt", 0], ["q1.txt", 1]]);
+    const rereads = redial.templates.filter(statement => statement.delphiFile === "q1_1.txt");
+    assert.equal(rereads.length, 1);
+    assert.deepEqual(rereads[0].params, [101, 7]);
+    await command("release", 7, { operationId: randomUUID(), reservationId: redial.reservationId });
+
+    // An independent CRM writer may take the same customer→schedule locks and reassign the due item.
+    await admin.beginTransaction();
+    let concurrent;
+    try {
+      await admin.query("SELECT CODIGO FROM clientes WHERE CODIGO=1 FOR UPDATE");
+      await admin.query("UPDATE campanhas_clientes SET OPERADOR=8 WHERE CODIGO=101");
+      const entersUpdate = new Promise(resolve => {
+        observeSql = sql => { if (sql.startsWith("UPDATE (")) resolve(); };
+      });
+      concurrent = command("reserve", 7, { operationId: randomUUID() });
+      await Promise.race([entersUpdate, concurrent.then(() => { throw new Error("The reservation did not execute an UPDATE"); })]);
+      await admin.commit();
+    } finally {
+      observeSql = undefined;
+      await admin.rollback();
+    }
+    const afterExternalWrite = await concurrent;
+    assert.equal(afterExternalWrite.schedule, null);
+    assert.deepEqual(afterExternalWrite.templates.filter(statement => statement.reservesSchedule)
+      .map(({ delphiFile, matchedSchedules }) => [delphiFile, matchedSchedules]),
+      [["q-1.txt", 0], ["q0.txt", 0], ["q1.txt", 0], ["q2.txt", 0]]);
+    assert.deepEqual((await admin.query("SELECT CONCLUIDO,OPERADOR,OPERADOR_LIGACAO FROM campanhas_clientes WHERE CODIGO=101"))[0],
+      [{ CONCLUIDO: "NAO", OPERADOR: 8, OPERADOR_LIGACAO: 0 }]);
   } finally {
     if (server) await new Promise(resolve => server.close(resolve));
     if (db) await db.close();

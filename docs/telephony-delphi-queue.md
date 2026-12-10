@@ -16,13 +16,13 @@ Quando o operador recebe agendas de representante, a vaga `OPERADOR=-2` exige v�
 
 O seletor reconhece as expressões fixas gravadas pelo Delphi e o formato compilado pelo cadastro web. Usa o código da agenda para resolver empates. Se `ORDERBY` estiver ausente ou usar uma expressão desconhecida, a seleção retorna erro de configuração. A mensagem deve orientar a conferência em **Campanhas → Ordenação**.
 
-A consulta de `prioridade_campanha` ocorre depois da escolha da agenda, como no Delphi. Uma janela ativa que abrange a UF da agenda é sinalizada ao fluxo de reserva para que o operador possa tentar novamente. A seleção mantém a agenda escolhida pela ordem original durante esse bloqueio.
+A consulta de `prioridade_campanha` ocorre depois da escolha da agenda, como no Delphi. Uma janela ativa que abrange a UF da agenda reverte a transação. A consulta mantém a agenda de maior precedência e registra as instruções executadas antes do bloqueio.
 
 As opções de discagem usam os três telefones gravados na agenda, em ordem. A validação considera 10 a 12 dígitos após normalizar a apresentação. A descrição vem da agenda ou da posição correspondente no cadastro quando a descrição da agenda estiver nula. A rediscagem `-100` é gerada por `uFinaliza.pas:1655` com o número escolhido no primeiro telefone. Ela participa de `q1` conforme a ordenação configurada.
 
 O retorno do comando interno assinado lista as instruções da consulta em ordem de execução. Cada item contém o SQL parametrizado e os valores vinculados em `params`, na ordem dos marcadores. A seleção, a consulta da agenda reservada e as operações de reserva já registradas nessa trilha usam o mesmo formato.
 
-O campo interno `delphiFile` identifica o arquivo correspondente à etapa. Em `q-1.txt`, `q0.txt`, `q1.txt` e `q2.txt`, o Delphi grava o UPDATE com a subconsulta de seleção. O Web executa o SELECT de seleção e o UPDATE de reserva em separado. O nome legado acompanha o UPDATE quando a etapa reserva a agenda. Numa prévia ou tentativa sem escrita, acompanha o SELECT da etapa. Os arquivos preservam o SQL executado pelo Web.
+O campo interno `delphiFile` identifica o arquivo correspondente à etapa. Em uma reserva, cada fase `q-1.txt`, `q0.txt`, `q1.txt` e `q2.txt` é um único UPDATE com a seleção ordenada na subconsulta. O UPDATE materializa até uma agenda candidata e confirma o mesmo estado antes de marcá-la como atendida. A trilha registra cada fase executada, com o número de agendas afetadas pelo comando. Zero abrange uma fase vazia ou uma alteração concorrente detectada pelas condições do UPDATE. A prévia usa SELECT e `q7.txt` usa SELECT em ambos os fluxos.
 
 Para uma nova reserva confirmada, a releitura da agenda tem o nome `q1_3.txt` após `q-1`, `q1_4.txt` após `q0`, `q1_1.txt` após `q1` ou rediscagem e `q1_2.txt` após `q2`. A consulta de reserva existente e as releituras de `q7` ficam sem esse rótulo. `Q5.TXT` e `Q6.TXT` estão comentados no Delphi.
 
@@ -31,6 +31,8 @@ Para validar a compatibilidade SQL, execute `npm run build` e `node --test tests
 ## Reserva e finalização
 
 A operação assinada `telephony.runtime` usa `reserve` para selecionar e reservar uma agenda. A transação registra o operador da ligação, preserva o responsável da carteira e abre ou reaproveita uma tentativa em `historico_cli`. Outra aba do mesmo operador recupera a reserva existente. O identificador da operação permite repetir a mesma consulta mesmo depois da liberação, sem avançar de novo.
+
+A confirmação do UPDATE devolve o código da agenda e distingue o operador anterior zero de nulo. A releitura da agenda travada recupera o responsável e o resultado anteriores, preservados pelo UPDATE. A reserva serializa as aquisições pelo bloqueio do Delphi quando ele possui uma linha. Nos demais casos, usa uma chave transitória no registro de operações, liberada na mesma transação.
 
 `currentReservation` retoma o atendimento do operador e `preview` consulta a seleção sem criar reserva. A próxima ligação automática usa o identificador do recibo do atendimento concluído e exclui o agendamento encerrado. A reserva requer `telephony_queue_reservations` e `telephony_queue_operations` em InnoDB. Somente em Infotec homolog, com destino fixado no CRM compartilhado, as tabelas têm prefixo `homolog_p03_`.
 

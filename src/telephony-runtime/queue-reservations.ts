@@ -1,10 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
+import { TenantDatabaseError } from "../tenant-database/error";
 import type { TenantDatabase } from "../tenant-database/tenant-database";
 import type { TenantTransaction } from "../tenant-database/transaction";
 import { fail, integer, uuid, type RuntimeCommand } from "./contract";
 import {
-	DelphiQueueSelectionError, delphiSelectionFile, loadDelphiQueueSchedule,
-	selectDelphiQueueCandidate, type DelphiQueueBranch,
+	DelphiQueueSelectionError, acquireDelphiQueueCandidate, loadDelphiQueueSchedule, selectDelphiQueueCandidate,
 } from "./delphi-queue";
 import { executeQueueStatement, type QueueSqlStatement } from "./queue-sql-trace";
 import { executeReservedLegacyCall } from "./reserved-legacy-call";
@@ -28,11 +28,17 @@ function blocked(templates: QueueSqlStatement[], blockedCode: string) {
 	return { ...empty(templates), blockedCode };
 }
 
-function orderBlocked(error: unknown, templates: QueueSqlStatement[] = []) {
+class QueueTimeRestricted extends TenantDatabaseError {
+	constructor(readonly templates: QueueSqlStatement[]) {
+		super("TENANT_TELEPHONY_QUEUE_TIME_RESTRICTED");
+	}
+}
+
+function orderBlocked(error: unknown) {
 	if (!(error instanceof DelphiQueueSelectionError) ||
 		!["TENANT_TELEPHONY_QUEUE_ORDER_MISSING", "TENANT_TELEPHONY_QUEUE_ORDER_INVALID"].includes(error.code))
 		throw error;
-	return blocked([...templates, ...error.statements], error.code);
+	return blocked(error.statements, error.code);
 }
 
 function only(input: Record<string, unknown>, names: string[]) {
@@ -41,10 +47,10 @@ function only(input: Record<string, unknown>, names: string[]) {
 
 async function findCurrent(
 	tx: TenantTransaction, actorId: number, claim: QueueReservation | null,
-	templates: QueueSqlStatement[] = [], newlyReservedBranch?: DelphiQueueBranch,
+	templates: QueueSqlStatement[] = [],
 ) {
 	if (!claim) return empty(templates);
-	const result = await loadDelphiQueueSchedule(tx, actorId, claim.schedule_id, newlyReservedBranch);
+	const result = await loadDelphiQueueSchedule(tx, actorId, claim.schedule_id);
 	templates.push(...result.statements);
 	if (!result.row || !reservedScheduleMatches(claim, result.row)) return empty(templates);
 	return {
@@ -56,16 +62,35 @@ async function findCurrent(
 	};
 }
 
-async function desktopGate(tx: TenantTransaction) {
+async function withDesktopGate<T>(tx: TenantTransaction, action: () => Promise<T>): Promise<T> {
 	const [table] = await tx.execute<{ ENGINE: string }[]>(
 		"SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='bloqueia_operador'",
 	);
-	if (!table) return;
-	if (table.ENGINE !== "InnoDB") return fail("QUEUE_UNAVAILABLE");
-	const rows = await tx.execute<{ BLOQUEADO: number }[]>(
-		"SELECT BLOQUEADO FROM bloqueia_operador ORDER BY BLOQUEADO LIMIT 2 FOR UPDATE",
+	if (table) {
+		if (table.ENGINE !== "InnoDB") return fail("QUEUE_UNAVAILABLE");
+		const rows = await tx.execute<{ BLOQUEADO: number }[]>(
+			"SELECT BLOQUEADO FROM bloqueia_operador ORDER BY BLOQUEADO LIMIT 2 FOR UPDATE",
+		);
+		if (rows.length) {
+			if (rows.length !== 1 || Number(rows[0]?.BLOQUEADO) !== 0) return fail("QUEUE_BUSY");
+			return action();
+		}
+	}
+	// With no desktop gate row, serialize Web acquisitions without locking parameters
+	// ahead of the customer. Finalization locks the customer before reading parameters.
+	const { operations } = queueStorage(tx.tenant);
+	const gate = "p03-queue-reservation-gate";
+	const inserted = await tx.execute<{ affectedRows: number }>(
+		`INSERT INTO ${operations} (operation_id,actor_id,request_hash,result_json,created_at)
+		 VALUES (?,0,'','{}',UTC_TIMESTAMP())`, [gate],
 	);
-	if (rows.length && (rows.length !== 1 || Number(rows[0]?.BLOQUEADO) !== 0)) return fail("QUEUE_BUSY");
+	if (inserted.affectedRows !== 1) return fail("QUEUE_BUSY");
+	const value = await action();
+	const removed = await tx.execute<{ affectedRows: number }>(
+		`DELETE FROM ${operations} WHERE operation_id=? AND actor_id=0`, [gate],
+	);
+	if (removed.affectedRows !== 1) return fail("QUEUE_BUSY");
+	return value;
 }
 
 export async function requireFinishReceipt(tx: TenantTransaction, actorId: number, operationId: string, id: number) {
@@ -81,13 +106,6 @@ export async function requireFinishReceipt(tx: TenantTransaction, actorId: numbe
 		if (rows.length) return;
 	}
 	return fail("SCHEDULE_UNAVAILABLE");
-}
-
-function sameSelection(current: Row, selected: Row) {
-	return (["CODIGO", "CLIENTE", "CAMPANHA", "OPERADOR", "OPERADOR_LIGACAO", "CONCLUIDO", "RESULTADO",
-		"DT_AGENDAMENTO", "AGENDA", "FONE1", "FONE2", "FONE3"] as const).every(
-		key => String(current[key] ?? "") === String(selected[key] ?? ""),
-	);
 }
 
 function safeText(value: unknown, limit: number, fallback: string) {
@@ -207,57 +225,34 @@ async function reserve(
 		ensureQueueCallFinished(current);
 	}
 	if (state && state["state"] !== "available") return fail("PAUSED");
-	await desktopGate(tx);
-	const excludedIds: number[] = current ? [current.schedule_id] : [];
-	for (let attempt = 0; attempt < 3; attempt++) {
-		let selected;
+	return withDesktopGate(tx, async () => {
+		const excludedIds: number[] = current ? [current.schedule_id] : [];
+		let candidate;
 		try {
-			selected = await selectDelphiQueueCandidate(tx, actorId, { ...(finishedId ? { finishedId } : {}), excludedIds });
+			candidate = await acquireDelphiQueueCandidate(tx, actorId, templates, { ...(finishedId ? { finishedId } : {}), excludedIds });
 		} catch (error) {
-			return orderBlocked(error, templates);
+			return orderBlocked(error);
 		}
-		templates.push(...selected.statements);
-		const candidate = selected.candidate;
-		if (!candidate) break;
-		const { branch, row } = candidate;
-		if (candidate.blockedStates.length) return blocked(templates, "TENANT_TELEPHONY_QUEUE_TIME_RESTRICTED");
-		const id = integer(Number(row.CODIGO))!;
-		const snapshot = await lockQueueSchedule(tx, id);
-		if (!snapshot || !sameSelection(snapshot, row)) {
-			excludedIds.push(id);
-			continue;
-		}
+		if (candidate?.blockedStates.length) throw new QueueTimeRestricted(templates);
 		if (current) await clearStaleClaim(tx, current, templates);
-		const reservationId = finishedId ? operationId : randomUUID();
-		const update = `UPDATE campanhas_clientes SET CONCLUIDO='SIM',OPERADOR_LIGACAO=?
-		 WHERE CODIGO=? AND CONCLUIDO=? AND OPERADOR <=> ? AND OPERADOR_LIGACAO <=> ? AND RESULTADO <=> ?`;
-		if (branch !== "q7") {
-			const delphiFile = delphiSelectionFile(branch);
-			const ack = await executeQueueStatement<{ affectedRows: number }>(tx, templates, "details", update, [
-				actorId, id, snapshot["CONCLUIDO"], snapshot["OPERADOR"], snapshot["OPERADOR_LIGACAO"], snapshot["RESULTADO"],
-			], delphiFile);
-			if (ack.affectedRows !== 1) return fail("RESERVATION_CHANGED");
-			// Delphi writes each successful selection and claim as one UPDATE.
-			const selectedStatement = selected.statements.find(statement => statement.delphiFile === delphiFile);
-			if (selectedStatement) delete selectedStatement.delphiFile;
+		if (!candidate) {
+			await writeOperation(tx, operationId, actorId, hash, { reservationId: null });
+			return empty(templates);
 		}
+		const { branch, row } = candidate;
+		const id = integer(Number(row.CODIGO))!;
+		const reservationId = finishedId ? operationId : randomUUID();
 		const { historyId, created } = await openAttempt(tx, actor, row, branch, templates);
 		const insert = `INSERT INTO ${queueStorage(tx.tenant).reservations}
 		 (schedule_id,operator_id,reservation_id,history_id,created_history,original_owner,original_concluded,
 		  original_operator_call,original_result,branch,reserved_at)
 		 VALUES (?,?,?,?,?,?,?,?,?,?,UTC_TIMESTAMP())`;
-		await executeQueueStatement(tx, templates, "details", insert, [id, actorId, reservationId, historyId, created, snapshot["OPERADOR"],
-			snapshot["CONCLUIDO"], snapshot["OPERADOR_LIGACAO"], snapshot["RESULTADO"], branch]);
-		await markInterruptedAttempts(tx, snapshot, templates);
+		await executeQueueStatement(tx, templates, "details", insert, [id, actorId, reservationId, historyId, created, row.OPERADOR,
+			candidate.originalConcluded, candidate.originalOperatorCall, row.RESULTADO, branch]);
+		await markInterruptedAttempts(tx, row, templates);
 		await writeOperation(tx, operationId, actorId, hash, { reservationId });
-		const view = await findCurrent(tx, actorId, await lockQueueReservation(tx, actorId, id, reservationId), templates, branch);
-		if (!view.schedule) return fail("RESERVATION_CHANGED");
-		return { ...view, resumed: branch === "q7" };
-	}
-	if (excludedIds.length >= 3 + (current ? 1 : 0)) return fail("QUEUE_BUSY");
-	if (current) await clearStaleClaim(tx, current, templates);
-	await writeOperation(tx, operationId, actorId, hash, { reservationId: null });
-	return empty(templates);
+		return { schedule: row, reservationId, branch, resumed: branch === "q7", templates };
+	});
 }
 
 async function release(tx: TenantTransaction, actorId: number, input: Record<string, unknown>, state: Row | null) {
@@ -330,5 +325,9 @@ export async function runQueueAction(
 		} catch (error) {
 			return orderBlocked(error);
 		}
-	}, queueDestination(tenant));
+	}, queueDestination(tenant)).catch(error => {
+		// A successful UPDATE followed by an active state restriction must roll back first.
+		if (error instanceof QueueTimeRestricted) return blocked(error.templates, error.code);
+		throw error;
+	});
 }
