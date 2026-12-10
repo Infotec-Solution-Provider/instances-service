@@ -69,7 +69,9 @@ export class TenantDatabase {
 			tenant.length > 191 ||
 			!/^[a-z][a-z0-9_.-]{0,63}$/i.test(operation) ||
 			!tables.length ||
-			tables.length > 32 ||
+			// Finish V2 holds metadata locks for up to two additional CRM tables
+			// when it reads current phones and verifies an explicit holiday date.
+			tables.length > (operation === "telephony.schedule.finish.v2" ? 34 : 32) ||
 			tables.some((table) => !/^[a-z][a-z0-9_]{0,63}$/i.test(table) &&
 				!(operation === operationalLogOperation && operationalLogTables.includes(table)))
 		) {

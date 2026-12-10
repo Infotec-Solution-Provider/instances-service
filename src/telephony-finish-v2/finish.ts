@@ -126,8 +126,15 @@ export interface FinishHooks {
 export function finishHash(input: FinishV2Input): string {
 	return createHash("sha256")
 		.update(
-			JSON.stringify([input.scheduleId, input.actorId, input.command, ...(input.reservationId ? [input.reservationId] : [])]),
+			JSON.stringify([input.scheduleId, input.actorId, input.command]),
 		)
+		.digest("hex");
+}
+
+function legacyReservationHash(input: FinishV2Input): string | undefined {
+	if (!input.reservationId) return undefined;
+	return createHash("sha256")
+		.update(JSON.stringify([input.scheduleId, input.actorId, input.command, input.reservationId]))
 		.digest("hex");
 }
 /** One durable command owns every CRM effect. No arbitrary caller SQL or external calls. */
@@ -157,10 +164,11 @@ export async function finishTelephonyV2(
 	);
 	if (receipts[0]) {
 		const r = receipts[0];
+		const previousHash = legacyReservationHash(input);
 		if (
 			Number(r["actor_id"]) !== actorId ||
 			Number(r["schedule_id"]) !== scheduleId ||
-			r["request_hash"] !== hash
+			(r["request_hash"] !== hash && (!previousHash || r["request_hash"] !== previousHash))
 		)
 			return conflict("Esta operação já foi usada para outro comando.");
 		return JSON.parse(String(r["result_json"])) as FinishV2Receipt;

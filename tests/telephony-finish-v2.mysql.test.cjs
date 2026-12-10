@@ -175,6 +175,7 @@ for (const port of ports)
 					(schedule_id,operator_id,reservation_id,history_id,original_owner,original_concluded,branch,reserved_at)
 					VALUES (41,7,?,?,0,'NAO','q0',NOW())`, [reservationId, history.insertId]);
 				await assert.rejects(run({ ...input(), reservationId: randomUUID() }), { code: "TELEPHONY_FINISH_CHANGED" });
+				await assert.rejects(run(input()), { code: "TELEPHONY_FINISH_CHANGED" });
 				const command = { ...input(), reservationId };
 				const receipt = await run(command);
 				assert.equal(receipt.historyId, history.insertId);
@@ -182,6 +183,12 @@ for (const port of ports)
 				assert.deepEqual((await conn.execute("SELECT FONE1,FONE2 FROM campanhas_clientes WHERE CODIGO=?", [receipt.successorScheduleId]))[0],
 					[{ FONE1: "51922223333", FONE2: "51944445555" }]);
 				await conn.query("DELETE FROM fones_campanha_cli");
+				assert.deepEqual(await run(command), receipt);
+				assert.deepEqual(await run({ ...command, reservationId: undefined }), receipt);
+				await assert.rejects(run({ ...command, reservationId: undefined, command: { ...command.command, observation: "Outra observação" } }),
+					{ code: "TELEPHONY_FINISH_CHANGED" });
+				const previousHash = createHash("sha256").update(JSON.stringify([command.scheduleId, command.actorId, command.command, reservationId])).digest("hex");
+				await conn.execute("UPDATE telephony_finish_operations SET request_hash=? WHERE operation_id=?", [previousHash, receipt.operationId]);
 				assert.deepEqual(await run(command), receipt);
 				assert.equal((await conn.query("SELECT COUNT(*) AS n FROM telephony_queue_reservations"))[0][0].n, 0);
 				assert.deepEqual((await conn.query("SELECT RESULTADO,TELEFONE,DATAHORA_FIM FROM historico_cli"))[0],

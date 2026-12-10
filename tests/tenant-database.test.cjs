@@ -525,3 +525,19 @@ test("configuration rejects unlimited/invalid budgets", () => {
 		);
 	assert.equal(tenantDatabaseConfig({}).connectionsPerTenant, 2);
 });
+
+test("only the typed finish V2 transaction can lock 34 CRM tables", async () => {
+	const f = fixture();
+	const tables = Array.from({ length: 34 }, (_, i) => `crm_table_${i}`);
+	try {
+		assert.equal(await f.db.transaction("alpha", "telephony.schedule.finish.v2", tables, async () => true), true);
+		await assert.rejects(f.db.transaction("alpha", "telephony.schedule.finish", tables, async () => true), {
+			code: "TENANT_TRANSACTION_INVALID_CONTEXT",
+		});
+		await assert.rejects(f.db.transaction("alpha", "telephony.schedule.finish.v2", [...tables, "extra"], async () => true), {
+			code: "TENANT_TRANSACTION_INVALID_CONTEXT",
+		});
+	} finally {
+		await f.db.close();
+	}
+});
