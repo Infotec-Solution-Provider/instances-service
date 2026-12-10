@@ -5,7 +5,7 @@ const mysql = require("mysql2/promise");
 const { compileDelphiQueueOrder } = require("../dist/telephony-runtime/delphi-queue-order");
 const { compileOrder } = require("../dist/catalog-ordering/ordering");
 const {
-  selectDelphiQueueCandidate, loadDelphiQueueSchedule, delphiCandidatePhones,
+  selectDelphiQueueCandidate, loadDelphiQueueSchedule, delphiCandidatePhones, DelphiQueueSelectionError,
 } = require("../dist/telephony-runtime/delphi-queue");
 
 test("aceita a ordenação conhecida do Delphi e da web e recusa configuração ausente ou opaca", () => {
@@ -142,13 +142,20 @@ async function checkDatabase(port) {
     assert.equal(rep.candidate?.row.CODIGO, 60);
     assert.deepEqual(rep.candidate?.blockedStates, ["RS"]);
     assert.deepEqual(delphiCandidatePhones(rep.candidate.row), [{ slot: 1, number: "5133334444", label: "" }]);
+    await connection.query("UPDATE prioridade_campanha SET ESTADO='SP'");
+    assert.deepEqual((await selectDelphiQueueCandidate(tx, 7, { finishedId: 10 })).candidate?.blockedStates, []);
     await connection.query("UPDATE operadores SET LIGA_REPRESENTANTE_DIAS=90 WHERE CODIGO=7");
     assert.equal((await selectDelphiQueueCandidate(tx, 7, { finishedId: 10 })).candidate?.row.CODIGO, 20);
     await connection.query("SET @inpulse_crm_transfer_at = NOW() - INTERVAL 2 DAY");
     assert.equal((await selectDelphiQueueCandidate(tx, 7, { finishedId: 10 })).candidate, null);
     await connection.query("SET @inpulse_crm_transfer_at = NULL");
     await connection.query("UPDATE parametros SET ORDERBY=NULL");
-    await assert.rejects(selectDelphiQueueCandidate(tx, 7), { code: "TENANT_TELEPHONY_QUEUE_ORDER_MISSING" });
+    await assert.rejects(selectDelphiQueueCandidate(tx, 7), error => {
+      assert(error instanceof DelphiQueueSelectionError);
+      assert.equal(error.code, "TENANT_TELEPHONY_QUEUE_ORDER_MISSING");
+      assert.deepEqual(error.statements.map(statement => statement.purpose), ["ordering"]);
+      return true;
+    });
   } finally {
     if (created) await connection.query(`DROP DATABASE \`${name}\``);
     await connection.end();

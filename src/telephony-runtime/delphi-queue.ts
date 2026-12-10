@@ -1,4 +1,5 @@
 import type { TenantTransaction } from "../tenant-database/transaction";
+import { TenantDatabaseError } from "../tenant-database/error";
 import { fail, integer } from "./contract";
 import { compileDelphiQueueOrder } from "./delphi-queue-order";
 
@@ -6,6 +7,12 @@ type DelphiQueueStage = "q7" | "q-1" | "q0" | "q1" | "q2";
 export type DelphiQueueBranch = DelphiQueueStage | "redial";
 type Sql = { sql: string; params: unknown[] };
 type Statement = { purpose: "ordering" | "candidate"; sql: string };
+
+export class DelphiQueueSelectionError extends TenantDatabaseError {
+  constructor(code: string, public readonly statements: Statement[]) {
+    super(code);
+  }
+}
 
 export interface DelphiQueueCandidate extends Record<string, unknown> {
   CODIGO: number;
@@ -170,9 +177,15 @@ export async function selectDelphiQueueCandidate(
   if (!row) return { candidate: null, statements };
   const referenceAt = string(row["referenceAt"]);
   if (!referenceAt) return fail("QUEUE_CONFIGURATION_UNAVAILABLE");
-  const order = compileDelphiQueueOrder(
-    string(row["ORDERBY"]), string(row["SEQUENCIADEORDENACAO"]), string(row["ORDENACAO_APENAS_CIDADE"]),
-  ).replace(/\bnow\(\)/gi, crmClock);
+  let order: string;
+  try {
+    order = compileDelphiQueueOrder(
+      string(row["ORDERBY"]), string(row["SEQUENCIADEORDENACAO"]), string(row["ORDENACAO_APENAS_CIDADE"]),
+    ).replace(/\bnow\(\)/gi, crmClock);
+  } catch (error) {
+    if (error instanceof TenantDatabaseError) throw new DelphiQueueSelectionError(error.code, statements);
+    throw error;
+  }
   const representative = string(row["LIGA_REPRESENTANTE"]) === "SIM";
   const representativeDays = representative && Number(row["hasRepresentativeDays"]) === 1
     ? Number((await read<Array<{ days: number }>>(
@@ -191,13 +204,14 @@ export async function selectDelphiQueueCandidate(
     const [row] = await read<DelphiQueueCandidate[]>("candidate", sql, params);
     if (!row) continue;
     const branch = stage === "q1" && Number(row.AGENDA) === -100 ? "redial" : stage;
-    const blockedStates = config.hasStatePriority
+    const activeStates = config.hasStatePriority
       ? (await read<Array<{ ESTADO: unknown }>>("candidate",
           `SELECT DISTINCT ESTADO FROM prioridade_campanha
             WHERE COD_CAMPANHA = ? AND ATIVO = 'SIM' AND HORAINI <= TIME(?) AND HORAFIM >= TIME(?)
             ORDER BY ESTADO LIMIT 50`, [row.CAMPANHA, config.referenceAt, config.referenceAt],
-        )).map(state => string(state.ESTADO))
+        )).map(state => string(state.ESTADO).trim().toUpperCase())
       : [];
+    const blockedStates = activeStates.includes(string(row.ESTADO).trim().toUpperCase()) ? activeStates : [];
     return { candidate: { branch, row, blockedStates }, statements };
   }
   return { candidate: null, statements };

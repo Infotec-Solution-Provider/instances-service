@@ -16,7 +16,7 @@ Quando o operador recebe agendas de representante, a vaga `OPERADOR=-2` exige v�
 
 O seletor reconhece as expressões fixas gravadas pelo Delphi e o formato compilado pelo cadastro web. Usa o código da agenda para resolver empates. Se `ORDERBY` estiver ausente ou usar uma expressão desconhecida, a seleção retorna erro de configuração. A mensagem deve orientar a conferência em **Campanhas → Ordenação**.
 
-A consulta de `prioridade_campanha` ocorre depois da escolha da agenda, como no Delphi. Uma janela ativa é sinalizada ao fluxo de reserva para que o operador possa tentar novamente. A seleção mantém a agenda escolhida pela ordem original durante esse bloqueio.
+A consulta de `prioridade_campanha` ocorre depois da escolha da agenda, como no Delphi. Uma janela ativa que abrange a UF da agenda é sinalizada ao fluxo de reserva para que o operador possa tentar novamente. A seleção mantém a agenda escolhida pela ordem original durante esse bloqueio.
 
 As opções de discagem usam os três telefones gravados na agenda, em ordem. A validação considera 10 a 12 dígitos após normalizar a apresentação. A descrição vem da agenda ou da posição correspondente no cadastro quando a descrição da agenda estiver nula. A rediscagem `-100` é gerada por `uFinaliza.pas:1655` com o número escolhido no primeiro telefone. Ela participa de `q1` conforme a ordenação configurada.
 
