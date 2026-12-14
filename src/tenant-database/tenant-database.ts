@@ -11,6 +11,7 @@ import { TenantDatabaseError } from "./error";
 import { createTenantMysqlPool } from "./mysql-pool";
 import { physicalServer, TenantPoolRegistry } from "./pool-registry";
 import { runTenantTransaction, TenantTransaction } from "./transaction";
+import { operationalLogOperation, operationalLogTables } from "./operational-log-retention";
 
 export class TenantDatabase {
 	private readonly admission: TenantAdmission;
@@ -53,6 +54,7 @@ export class TenantDatabase {
 		operation: string,
 		tables: readonly string[],
 		callback: (transaction: TenantTransaction) => Promise<T>,
+		expectedDestination?: Pick<TenantDestination, "host" | "port" | "database">,
 	): Promise<T> {
 		if (this.closed)
 			return Promise.reject(
@@ -64,7 +66,8 @@ export class TenantDatabase {
 			!/^[a-z][a-z0-9_.-]{0,63}$/i.test(operation) ||
 			!tables.length ||
 			tables.length > 32 ||
-			tables.some((table) => !/^[a-z][a-z0-9_]{0,63}$/i.test(table) && !["_log","_logdetalhe"].includes(table))
+			tables.some((table) => !/^[a-z][a-z0-9_]{0,63}$/i.test(table) && !["_log","_logdetalhe"].includes(table) &&
+				!(operation === operationalLogOperation && operationalLogTables.includes(table)))
 		) {
 			return Promise.reject(
 				new TenantDatabaseError("TENANT_TRANSACTION_INVALID_CONTEXT"),
@@ -83,6 +86,7 @@ export class TenantDatabase {
 			operation,
 			[...new Set(tables)],
 			callback,
+			expectedDestination,
 		);
 		this.inFlight.add(work);
 		void work.then(
@@ -96,6 +100,7 @@ export class TenantDatabase {
 		operation: string,
 		tables: readonly string[],
 		callback: (transaction: TenantTransaction) => Promise<T>,
+		expectedDestination?: Pick<TenantDestination, "host" | "port" | "database">,
 	): Promise<T> {
 		const started = Date.now();
 		let leave: (() => void) | undefined;
@@ -120,6 +125,11 @@ export class TenantDatabase {
 					(!Number.isSafeInteger(destination.connectionTimeoutMs) || destination.connectionTimeoutMs < 1 || destination.connectionTimeoutMs > 10000))
 			)
 				throw new TenantDatabaseError("TENANT_DESTINATION_INVALID");
+			if (expectedDestination && (
+				destination.host !== expectedDestination.host ||
+				destination.port !== expectedDestination.port ||
+				destination.database !== expectedDestination.database
+			)) throw new TenantDatabaseError("TENANT_DESTINATION_INVALID");
 			leave = await this.admission.enter(
 				tenant,
 				physicalServer(destination),
@@ -143,16 +153,19 @@ export class TenantDatabase {
 				this.config,
 				callback,
 				operation.startsWith("crm.catalog-ordering.") ||
+					operation === "crm.schedule.odim.write" ||
+					operation === operationalLogOperation ||
 					operation === "crm.proposal.change" ||
 					operation === "crm.satisfaction.question.write" ||
 					operation === "crm.administration.transfer" ||
+					operation === "crm.administration.actions" ||
 					operation === "crm.customer.write" ||
 					operation === "crm.registration.write" ||
 					operation === "telephony.schedule.finish" ||
 					operation === "telephony.schedule.finish.v2" ||
 					operation === "telephony.runtime",
-				operation === "crm.administration.transfer" || operation === "telephony.schedule.finish.v2" || operation === "telephony.runtime",
-				operation === "crm.registration.write",
+				operation === "crm.administration.transfer" || operation === "crm.administration.actions" || operation === "telephony.schedule.finish.v2" || operation === "telephony.runtime",
+				operation === "crm.registration.write" || operation === "crm.schedule.odim.write",
 			);
 			outcome = "COMMITTED";
 			code = "OK";

@@ -6,6 +6,12 @@ interface StateItem {
 	name: string;
 }
 
+export interface Municipality {
+	id: number;
+	name: string;
+	uf: string;
+}
+
 interface MemoryEntry<T> {
 	data: T;
 	expiresAt: number;
@@ -72,6 +78,29 @@ class GeoCacheService {
 		);
 
 		return [...data].sort((a, b) => a.localeCompare(b));
+	}
+
+	public static async getMunicipalities(): Promise<Municipality[]> {
+		return this.getOrRefresh("municipalities:ibge:v1", this.CITIES_TTL_MS, async () => {
+			const options = { timeout: 6000, maxContentLength: 16 * 1024 * 1024 };
+			const [states, municipalities] = await Promise.all([
+				axios.get<Array<{ id: number; sigla: string }>>(`${this.IBGE_BASE_URL}/estados`, options),
+				axios.get<Array<{ id: number; nome: string }>>(`${this.IBGE_BASE_URL}/municipios`, options),
+			]);
+			const ufById = new Map(states.data.map(({ id, sigla }) => [id, sigla]));
+			const result = municipalities.data.map(({ id, nome }) => ({
+				id, name: nome, uf: ufById.get(Math.floor(id / 100000)) ?? "",
+			}));
+			if (ufById.size !== 27 || result.length < 5000 || result.length > 10000 ||
+				new Set(result.map(({ id }) => id)).size !== result.length ||
+				new Set(result.map(({ uf }) => uf)).size !== 27 ||
+				result.some(({ id, name, uf }) =>
+					!Number.isInteger(id) || id < 1000000 || id > 9999999 ||
+					typeof name !== "string" || !name.trim() || name.length > 120 || !/^[A-Z]{2}$/.test(uf)
+				))
+				throw new Error("Invalid IBGE municipality catalog");
+			return result;
+		});
 	}
 
 	private static async getOrRefresh<T>(
