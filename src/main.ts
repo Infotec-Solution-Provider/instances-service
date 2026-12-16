@@ -10,6 +10,7 @@ import PoolsController from "./controllers/pools.controller";
 import AuthController from "./controllers/auth.controller";
 import GeoController from "./controllers/geo.controller";
 import { Logger, logRoutes } from "@in.pulse-crm/utils";
+import { startTemporaryScheduleExpiry } from "./services/schedule-temporary-expiry.service";
 import { startZeroTierRecovery } from "./services/zerotier-recovery.service";
 import { createTenantTransactionsRouter } from "./controllers/tenant-transactions.controller";
 import { createOperationalLogRetentionRouter } from "./controllers/operational-log-retention.controller";
@@ -63,4 +64,5 @@ app.use(handleRequestError);
 app.listen(appPort, () => {
 	console.log(`App is running on port ${appPort}`);
 	startZeroTierRecovery();
+	startTemporaryScheduleExpiry();
 });

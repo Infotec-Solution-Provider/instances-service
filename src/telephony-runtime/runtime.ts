@@ -1,3 +1,4 @@
+import { temporaryScheduleBlocked } from "../tenant-database/schedule-temporary";
 import { runtimeMetrics } from "./metrics";
 export { runtimeMetrics } from "./metrics";
 import { createHash } from "node:crypto";
@@ -425,7 +426,7 @@ export async function executeRuntime(
 				Number(schedule["CLIENTE"]) !== customerId ||
 				Number(schedule["OPERADOR"]) !== actorId ||
 				schedule["CONCLUIDO"] !== "NAO" ||
-				customer?.["ATIVO"] !== "SIM"
+				customer?.["ATIVO"] !== "SIM" || await temporaryScheduleBlocked(tx, scheduleId)
 			)
 				return fail("SCHEDULE_UNAVAILABLE");
 		}

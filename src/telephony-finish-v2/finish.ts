@@ -1,3 +1,4 @@
+import { recordTemporaryScheduleChange } from "../tenant-database/schedule-temporary";
 import { createHash } from "node:crypto";
 import type { TenantTransaction } from "../tenant-database/transaction";
 import { requireHolidaySchedulingAllowed } from "../tenant-database/schedule-holiday";
@@ -706,6 +707,7 @@ export async function finishTelephonyV2(
 		historyId,
 	});
 	if (claim) await deleteQueueReservation(tx, claim);
+	await recordTemporaryScheduleChange(tx, [scheduleId], "closed");
 	ack(
 		await tx.execute(
 			"INSERT INTO telephony_finish_operations (operation_id,actor_id,schedule_id,request_hash,result_json,created_at) VALUES (?,?,?,?,?,UTC_TIMESTAMP())",

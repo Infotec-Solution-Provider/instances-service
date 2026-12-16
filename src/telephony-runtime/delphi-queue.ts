@@ -4,6 +4,7 @@ import { fail, integer } from "./contract";
 import { compileDelphiQueueOrder } from "./delphi-queue-order";
 import { executeQueueStatement, type DelphiQueueFile, type QueueSqlParam, type QueueSqlStatement } from "./queue-sql-trace";
 import { lockQueueSchedule } from "./queue-reservation-store";
+import { temporaryScheduleTable, temporaryQueueEligible } from "../tenant-database/schedule-temporary";
 import { scheduleBatchPublicTable } from "../tenant-database/schedule-batch";
 
 type DelphiQueueStage = "q7" | "q-1" | "q0" | "q1" | "q2";
@@ -60,6 +61,7 @@ interface QueueConfig {
   hasStatePriority: boolean;
   hasPublicAgendaPause: boolean;
   hasBatchPublic: boolean;
+  hasTemporary: boolean;
 }
 
 interface AcquiredCandidate {
@@ -78,7 +80,7 @@ type QueuePass = { stage: DelphiQueueStage; batchPublicFallback?: true };
 function queuePasses(config: QueueConfig): QueuePass[] {
   const passes: QueuePass[] = phases.map(stage => ({ stage }));
   // Delphi q2 takes the second public candidate. A batch can leave a single normal item ready.
-  if (config.hasBatchPublic) passes.push({ stage: "q2", batchPublicFallback: true });
+  if (config.hasBatchPublic || config.hasTemporary) passes.push({ stage: "q2", batchPublicFallback: true });
   return passes;
 }
 const rereadFiles: Partial<Record<DelphiQueueBranch, DelphiQueueFile>> = {
@@ -143,7 +145,9 @@ const configurationSql = `SELECT DATE_FORMAT(${crmClock}, '%Y-%m-%d %H:%i:%s') A
   EXISTS (SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()
     AND TABLE_NAME = 'prioridade_campanha') AS hasStatePriority,
   EXISTS (SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()
-    AND TABLE_NAME = '${scheduleBatchPublicTable}' AND ENGINE='InnoDB') AS hasBatchPublic
+    AND TABLE_NAME = '${scheduleBatchPublicTable}' AND ENGINE='InnoDB') AS hasBatchPublic,
+  EXISTS (SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()
+    AND TABLE_NAME = '${temporaryScheduleTable}') AS hasTemporary
 FROM operadores actor
 LEFT JOIN (SELECT ORDERBY, SEQUENCIADEORDENACAO, ORDENACAO_APENAS_CIDADE, FUSO_HORARIO
   FROM parametros ORDER BY CODIGO LIMIT 1) settings ON 1=1
@@ -181,6 +185,7 @@ function candidateQuery(
     where("cc.CONCLUIDO = 'NAO' AND cc.DT_AGENDAMENTO <= ? AND LENGTH(cc.FONE1) >= 10", config.referenceAt);
     where("COALESCE(cc.OPERADOR_LIGACAO, 0) = 0");
     where(noExclusions);
+    if (config.hasTemporary) where(temporaryQueueEligible("cc"));
     const shared = phase === "q0" || phase === "q2";
     if (shared) {
       // Delphi's OR with NULL followed by OPERADOR <> -2 accepts only literal 0.
@@ -189,8 +194,12 @@ function candidateQuery(
       where(member, actorId);
       where(operatorGeography, actorId, actorId, actorId, actorId);
       if (batchPublicFallback) {
-        where(`EXISTS (SELECT 1 FROM ${scheduleBatchPublicTable} bi
+        const candidates: string[] = [];
+        if (config.hasBatchPublic) candidates.push(`EXISTS (SELECT 1 FROM ${scheduleBatchPublicTable} bi
           WHERE bi.schedule_id=cc.CODIGO AND bi.customer_id=cc.CLIENTE)`);
+        if (config.hasTemporary) candidates.push(`EXISTS (SELECT 1 FROM ${temporaryScheduleTable} t
+          WHERE t.schedule_id=cc.CODIGO AND t.status='active' AND t.expires_on>=DATE(${crmClock}))`);
+        where(`(${candidates.join(" OR ")})`);
       }
     } else if (config.representative) {
       // q1's preliminary SELECT can only add the same membership predicate
@@ -249,6 +258,7 @@ async function readQueueConfig(
     hasStatePriority: Number(row["hasStatePriority"]) === 1,
     hasPublicAgendaPause: Number(row["hasPublicAgendaPause"]) === 1,
     hasBatchPublic: Number(row["hasBatchPublic"]) === 1,
+    hasTemporary: Number(row["hasTemporary"]) === 1,
   };
 }
 
@@ -337,7 +347,7 @@ SET current_schedule.CONCLUIDO = 'SIM',
     current_schedule.OPERADOR_LIGACAO = IF(
       LAST_INSERT_ID(chosen.CODIGO + ${nullOperatorOffset} * (chosen.OPERADOR_LIGACAO IS NULL)) > 0,
       ?, current_schedule.OPERADOR_LIGACAO)
-WHERE current_schedule.CONCLUIDO = 'NAO'
+WHERE current_schedule.CONCLUIDO = 'NAO'${config.hasTemporary ? `\n  AND ${temporaryQueueEligible('current_schedule')}` : ""}
   AND current_schedule.CLIENTE = chosen.CLIENTE
   AND current_schedule.CAMPANHA = chosen.CAMPANHA
   AND current_schedule.OPERADOR <=> chosen.OPERADOR

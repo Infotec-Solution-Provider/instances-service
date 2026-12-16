@@ -2,6 +2,7 @@ import { deactivationTables, runDeactivation } from "../tenant-database/user-dea
 import { deactivationOperation, parseDeactivation } from "../tenant-database/user-deactivation-contract";
 import { createManualAttendance, manualAttendanceTables, parseManualAttendance, readManualAttendance } from "../tenant-database/manual-attendance";
 import { correctScheduleResult, parseResultCorrection, resultCorrectionTables } from "../tenant-database/result-correction";
+import { recordTemporaryScheduleChange, temporaryScheduleDestination, temporaryScheduleEnabled } from "../tenant-database/schedule-temporary";
 import { parseScheduleBatchCommand, runScheduleBatch, scheduleBatchEnabled, scheduleBatchOperation, scheduleBatchTables } from "../tenant-database/schedule-batch";
 import { createSchedule, parseScheduleCreate, scheduleCreateOperation, scheduleCreateTables } from "../tenant-database/schedule-create";
 import { holidayBlockedCode, requireHolidaySchedulingAllowed, scheduleHolidayEnabled, scheduleHolidayTables } from "../tenant-database/schedule-holiday";
@@ -758,8 +759,11 @@ export function createTenantTransactionsRouter(
 			if (req.body?.operation === scheduleBatchOperation) {
 				const instance = req.params["instance"]!;
 				const command = parseScheduleBatchCommand(req.body);
-				const databaseName = reviewedHomologCrmDatabase(instance);
-				const enabled = scheduleBatchEnabled(instance);
+				const temporary = command.action === "review" || "scheduleIds" in command;
+				const target = temporaryScheduleDestination(instance);
+				const databaseName = temporary ? target?.database : reviewedHomologCrmDatabase(instance);
+				const enabled = temporary ? Boolean(target) && (!("temporary" in command) || temporaryScheduleEnabled(instance)) :
+					scheduleBatchEnabled(instance) || (command.action === "options" && command.includeTemporary === true && Boolean(target));
 				const receiptOnly = command.action === "receipt" && process.env["ADMIN_ENVIRONMENT"] === "homolog";
 				if (!databaseName || (!enabled && !receiptOnly)) {
 					if (command.action === "options") return res.json({ data: { enabled: false, publicAvailable: false } });
@@ -767,7 +771,7 @@ export function createTenantTransactionsRouter(
 				}
 				const data = await database().transaction(
 					instance, scheduleBatchOperation, scheduleBatchTables(command),
-					tx => runScheduleBatch(tx, command, key),
+					tx => runScheduleBatch(tx, command, key, scheduleBatchEnabled(instance)),
 					{ host: "127.0.0.1", port: 3306, database: databaseName },
 				);
 				return res.json({ data });
@@ -1230,8 +1234,18 @@ export function createTenantTransactionsRouter(
 								: {}),
 						});
 					}
-					if (batch.operation === "telephony.schedule.finish")
+					if (batch.operation === "telephony.schedule.finish") {
 						await applyFinalizationBlockRequest(tx, batch.scheduleId!, batch.blockApprovalRequired);
+						await recordTemporaryScheduleChange(tx, [batch.scheduleId!], "closed");
+					}
+					if (batch.operation === "telephony.schedule.edit" && temporaryScheduleDestination(tx.tenant)) {
+						const update = batch.statements[0]!;
+						const whereId = /\bWHERE\s+cc\.CODIGO\s*=\s*\?/i.exec(update.sql);
+						if (whereId) {
+							const scheduleId = Number(update.params[update.sql.slice(0, whereId.index).split("?").length - 1]);
+							await recordTemporaryScheduleChange(tx, [scheduleId], "changed");
+						}
+					}
 					if (claim && reservedClock && reservedSchedule && batch.reservation && historyId) {
 						const successorScheduleId = await createReservedLegacySuccessor(
 							tx, batch.reservation, reservedSchedule, Number(batch.statements[1]!.params[4]), reservedClock.finished,

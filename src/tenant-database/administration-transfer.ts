@@ -1,3 +1,4 @@
+import { recordTemporaryScheduleChange } from "./schedule-temporary";
 import {
 	AdministrationFault,
 	checkSchema,
@@ -216,6 +217,7 @@ export async function transferCustomers(
 					rows.length,
 				);
 		}
+		await recordTemporaryScheduleChange(tx, effects.schedules.map(row => Number(row["CODIGO"])), "changed");
 		await mutate(
 			"INSERT INTO crm_administration_transfers (operation_id,request_hash,actor_id,transfer_id,before_json,after_json,created_at) VALUES (?,?,?,?,?,?,UTC_TIMESTAMP())",
 			[
