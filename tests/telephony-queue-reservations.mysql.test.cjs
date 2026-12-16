@@ -273,11 +273,23 @@ for (const port of ports) test(`claim, replay e finalização de reserva no MySQ
     assert.equal((await admin.execute("SELECT RESULTADO,DATA_HORA_FIM FROM campanhas_clientes WHERE CODIGO=?", [durable.schedule.CODIGO]))[0][0].DATA_HORA_FIM, null);
 
     // q2 reserves only its second candidate and returns the exact previously null call operator on release.
-    await admin.query(`DELETE FROM telephony_queue_reservations; DELETE FROM campanhas_clientes;
+    await admin.query(`ALTER TABLE campanhas ADD PAUSAR_AG_PUBLICA CHAR(3) NULL;
+      DELETE FROM telephony_queue_reservations; DELETE FROM campanhas_clientes;
       INSERT INTO campanhas_clientes
       (CODIGO,CLIENTE,CAMPANHA,OPERADOR,OPERADOR_LIGACAO,CONCLUIDO,RESULTADO,DT_AGENDAMENTO,AGENDA,ORDEM,FONE1)
-      VALUES(101,1,1,0,0,'NAO',NULL,NOW()-INTERVAL 1 HOUR,0,1,'51911112222'),
+      VALUES(101,1,1,0,0,'NAO',NULL,NOW()-INTERVAL 1 HOUR,-200,1,'51911112222'),
         (102,2,1,0,NULL,'NAO',77,NOW()-INTERVAL 1 HOUR,0,2,'51922223333')`);
+    assert.equal((await command("preview", 7)).schedule.CODIGO, 101);
+    await admin.query("UPDATE campanhas SET PAUSAR_AG_PUBLICA='SIM'");
+    assert.equal((await command("preview", 7)).schedule, null);
+    assert.equal((await command("reserve", 7, { operationId: randomUUID() })).schedule, null);
+    await admin.query("UPDATE campanhas_clientes SET OPERADOR=7 WHERE CODIGO=101");
+    assert.equal((await command("preview", 7)).schedule.CODIGO, 101);
+    const assigned = await command("reserve", 7, { operationId: randomUUID() });
+    assert.equal(assigned.schedule.CODIGO, 101);
+    await command("release", 7, { operationId: randomUUID(), reservationId: assigned.reservationId });
+    await admin.query(`UPDATE campanhas_clientes SET OPERADOR=0,AGENDA=0 WHERE CODIGO=101;
+      UPDATE campanhas SET PAUSAR_AG_PUBLICA='NAO'`);
     const q2 = await command("reserve", 7, { operationId: randomUUID() });
     assert.equal(q2.branch, "q2");
     assert.equal(q2.schedule.CODIGO, 102);
@@ -289,7 +301,8 @@ for (const port of ports) test(`claim, replay e finalização de reserva no MySQ
     await command("release", 7, { operationId: randomUUID(), reservationId: q2.reservationId });
     assert.deepEqual((await admin.query("SELECT CONCLUIDO,OPERADOR,OPERADOR_LIGACAO,RESULTADO FROM campanhas_clientes WHERE CODIGO=102"))[0],
       [{ CONCLUIDO: "NAO", OPERADOR: 0, OPERADOR_LIGACAO: null, RESULTADO: 77 }]);
-    await admin.query(`UPDATE campanhas_clientes SET CONCLUIDO='SIM',OPERADOR_LIGACAO=7,RESULTADO=0,DATA_HORA_LIG=NOW()
+    await admin.query(`UPDATE campanhas SET PAUSAR_AG_PUBLICA='SIM';
+      UPDATE campanhas_clientes SET CONCLUIDO='SIM',OPERADOR_LIGACAO=7,RESULTADO=0,DATA_HORA_LIG=NOW()
       WHERE CODIGO=102`);
     const q7 = await command("reserve", 7, { operationId: randomUUID() });
     assert.equal(q7.branch, "q7");

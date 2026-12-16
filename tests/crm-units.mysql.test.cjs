@@ -129,6 +129,17 @@ for (const port of require("./isolated-mysql-ports.cjs")(
 					}),
 					{ code: "TENANT_ORDERING_CHANGED" },
 				);
+				const { CODIGO: campaignId, ...pauseSnapshot } =
+					(await run("alpha", "campaign-context", { id: CODIGO })).campaign;
+				for (const [before, after] of [[null, "SIM"], ["SIM", "NAO"]]) {
+					const updated = await run("alpha", "campaign-patch", {
+						id: campaignId,
+						changes: { PAUSAR_AG_PUBLICA: after },
+						expected: { ...pauseSnapshot, PAUSAR_AG_PUBLICA: before },
+					});
+					assert.equal(updated.PAUSAR_AG_PUBLICA, after);
+					assert.equal(updated.PAUSADA, "SIM");
+				}
 				const concurrent = await Promise.allSettled(
 					[12, 13].map((id) =>
 						run("alpha", "campaign-create", {
