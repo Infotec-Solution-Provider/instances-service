@@ -1,4 +1,5 @@
 import type { TenantTransaction } from "../tenant-database/transaction";
+import { TenantDatabaseError } from "../tenant-database/error";
 import { fail } from "./contract";
 
 export const reservationTable = "telephony_queue_reservations";
@@ -34,6 +35,24 @@ export function queueStorage(tenant: string) {
 }
 
 export function queueDestination(tenant: string) {
+	// A local copy retains the original table names. Pin the expected database
+	// independently of the catalog so a stale mapping cannot open a remote CRM.
+	const localTenants = process.env["CRM_LOCAL_QUEUE_TENANTS"]?.split(",");
+	if (localTenants !== undefined) {
+		const url = process.env["INSTANCES_DATABASE_URL"] ?? "";
+		const catalog = URL.canParse(url) ? new URL(url) : null;
+		if (
+			process.env["NODE_ENV"] !== "development" ||
+			process.env["ADMIN_ENVIRONMENT"] !== "homolog" ||
+			process.env["CRM_LOCAL_SERVICE"] !== "instances-service" ||
+			process.env["LISTEN_PORT"] !== "8000" ||
+			catalog?.protocol !== "mysql:" || catalog.host !== "127.0.0.1:3307" ||
+			catalog.pathname !== "/homolog_local_instances" ||
+			localTenants.some(name => !/^[a-z0-9][a-z0-9_-]{0,57}$/.test(name)) ||
+			!localTenants.includes(tenant)
+		) throw new TenantDatabaseError("TENANT_DESTINATION_INVALID");
+		return { host: "127.0.0.1", port: 3306, database: `local_${tenant}` };
+	}
 	return queueStorage(tenant).sharedHomolog
 		? { host: "127.0.0.1", port: 3306, database: "crm-sgr-infotec-prod" }
 		: undefined;
