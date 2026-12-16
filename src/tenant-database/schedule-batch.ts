@@ -3,6 +3,9 @@ import { reservationRuntimeEnabled, reservationStorageAvailable, queueStorage } 
 import { crmSchedulePhones, insertManualSchedule } from "./schedule-create";
 import { readScheduleBatchCalendar } from "./schedule-batch-calendar";
 import { civilText, civilTime, minute } from "./schedule-window-rules";
+import { temporaryScheduleTable, temporaryScheduleEnabled, temporaryScheduleDestination,
+	captureTemporarySchedules, closeTemporarySchedule, readTemporaryReviews,
+	scheduleIsBusy, readTemporarySchedules, checkTemporaryWrites, temporaryOpenCalls, readTemporaryOutcomes } from "./schedule-temporary";
 import { TenantDatabaseError } from "./error";
 import type { TenantTransaction } from "./transaction";
 
@@ -16,9 +19,13 @@ const publicTables = ["campanhasxoperadores", "ddd_operadores", "estados_operado
 type Row = Record<string, unknown>;
 type Destination = { kind: "current" | "public" } | { kind: "operator"; operatorId: number };
 type Actor = { actorId: number; sectorId: number | null };
-type Selection = { customerIds: number[]; scheduledAt: string; destination: Destination };
+type Selection = { scheduledAt: string; destination: Destination } & (
+	{ customerIds: number[] } |
+	{ scheduleIds: number[]; activeScheduleIds: number[]; temporary: { expiresOn: string; priority: "normal" | "supervisor" } } |
+	{ scheduleIds: number[]; activeScheduleIds: number[]; resolveReview: true }
+);
 export type ScheduleBatchCommand = Actor & (
-	{ action: "options" } | { action: "receipt"; operationId: string } |
+	{ action: "options"; includeTemporary?: true } | { action: "receipt"; operationId: string } | { action: "review"; after: number } |
 	(Selection & ({ action: "preview" } | { action: "confirm"; operationId: string; version: string }))
 );
 type SelectionCommand = Extract<ScheduleBatchCommand, { action: "preview" | "confirm" }>;
@@ -54,8 +61,9 @@ export function parseScheduleBatchCommand(value: unknown): ScheduleBatchCommand 
 		return fail("INVALID");
 	const actor = { actorId, sectorId };
 	if (action === "options") {
-		keys(input, []);
-		return { ...actor, action };
+		keys(input, ["includeTemporary"]);
+		if ("includeTemporary" in input && input["includeTemporary"] !== true) return fail("INVALID");
+		return { ...actor, action, ...(input["includeTemporary"] === true ? { includeTemporary: true } : {}) };
 	}
 	const operationId = input["operationId"];
 	if (action === "receipt") {
@@ -63,24 +71,57 @@ export function parseScheduleBatchCommand(value: unknown): ScheduleBatchCommand 
 		if (!validOperation(operationId)) return fail("INVALID");
 		return { ...actor, action, operationId };
 	}
+	if (action === "review") {
+		keys(input, ["after"]);
+		const after = input["after"];
+		if (after !== 0 && !isId(after)) return fail("INVALID");
+		return { ...actor, action, after };
+	}
 	if (action !== "preview" && action !== "confirm") return fail("INVALID");
-	keys(input, ["customerIds", "scheduledAt", "destination", ...(action === "confirm" ? ["operationId", "version"] : [])]);
-	const { customerIds, scheduledAt, version } = input;
-	if (!Array.isArray(customerIds) || !customerIds.length || customerIds.length > 50 ||
-		!customerIds.every(isId) || new Set(customerIds).size !== customerIds.length ||
+	const rescheduling = "scheduleIds" in input;
+	keys(input, [rescheduling ? "scheduleIds" : "customerIds", "scheduledAt", "destination",
+		...(rescheduling ? ["activeScheduleIds", "temporary", "resolveReview"] : []),
+		...(action === "confirm" ? ["operationId", "version"] : [])]);
+	const { scheduledAt, version } = input;
+	const ids = input[rescheduling ? "scheduleIds" : "customerIds"];
+	if (!Array.isArray(ids) || !ids.length || (!rescheduling && ids.length > 50) ||
+		!ids.every(isId) || new Set(ids).size !== ids.length ||
 		typeof scheduledAt !== "string" || !scheduledAt.includes("T") || !Number.isFinite(civilTime(scheduledAt)))
 		return fail("INVALID");
-	const { kind, operatorId } = object(input["destination"]);
-	keys(object(input["destination"]), kind === "operator" ? ["kind", "operatorId"] : ["kind"]);
-	let destination: Destination;
-	if (kind === "current" || kind === "public") destination = { kind };
-	else if (kind === "operator" && isId(operatorId)) destination = { kind, operatorId };
-	else return fail("INVALID");
-	const selected = { ...actor, customerIds: [...customerIds].sort((a, b) => a - b), scheduledAt, destination };
+	const base = { ...actor, scheduledAt, destination: parseDestination(input["destination"]) };
+	const sorted = [...ids].sort((a, b) => a - b);
+	let selected: Actor & Selection;
+	if (rescheduling) {
+		const active = input["activeScheduleIds"] ?? [];
+		const selectedIds = new Set(ids);
+		if (!Array.isArray(active) || active.length > ids.length || !active.every(id => selectedIds.has(id)))
+			return fail("INVALID");
+		if (input["resolveReview"] === true && !("temporary" in input) && ids.length === 1) {
+			selected = { ...base, scheduleIds: sorted, activeScheduleIds: active, resolveReview: true };
+		} else {
+			if ("resolveReview" in input) return fail("INVALID");
+			const validity = object(input["temporary"]);
+			keys(validity, ["expiresOn", "priority"]);
+			const { expiresOn, priority } = validity;
+			if (typeof expiresOn !== "string" || !Number.isFinite(civilTime(expiresOn + "T00:00:00")) ||
+				expiresOn < scheduledAt.slice(0, 10) || expiresOn === "9999-12-31" || (priority !== "normal" && priority !== "supervisor"))
+				return fail("INVALID");
+			selected = { ...base, scheduleIds: sorted, activeScheduleIds: active, temporary: { expiresOn, priority } };
+		}
+	} else selected = { ...base, customerIds: sorted };
 	if (action === "preview") return { ...selected, action };
 	if (!validOperation(operationId) || typeof version !== "string" || !/^[a-f0-9]{64}$/.test(version))
 		return fail("INVALID");
 	return { ...selected, action, operationId, version };
+}
+
+function parseDestination(value: unknown): Destination {
+	const input = object(value);
+	const { kind, operatorId } = input;
+	keys(input, kind === "operator" ? ["kind", "operatorId"] : ["kind"]);
+	if (kind === "current" || kind === "public") return { kind };
+	if (kind === "operator" && isId(operatorId)) return { kind, operatorId };
+	return fail("INVALID");
 }
 
 function validOperation(value: unknown): value is string {
@@ -88,7 +129,10 @@ function validOperation(value: unknown): value is string {
 }
 
 export function scheduleBatchTables(command: ScheduleBatchCommand) {
-	return command.action === "receipt" ? ["operadores", receiptTable] : [...calendarTables, receiptTable, scheduleBatchPublicTable];
+	if (command.action === "receipt") return ["operadores", receiptTable];
+	if (command.action === "review") return ["operadores", temporaryScheduleTable, "campanhas_clientes", "clientes"];
+	if ("scheduleIds" in command) return [...calendarTables, receiptTable, scheduleBatchPublicTable, temporaryScheduleTable];
+	return [...calendarTables, receiptTable, scheduleBatchPublicTable];
 }
 
 const marks = (values: readonly unknown[]) => values.map(() => "?").join(",");
@@ -105,14 +149,17 @@ async function publicAvailable(tx: TenantTransaction, restricted: boolean) {
 	return tables.length === publicTables.length;
 }
 
-async function readPublicOperators(tx: TenantTransaction, ids: number[], scheduledAt: string, lock: string) {
+async function readPublicOperators(tx: TenantTransaction, ids: number[], scheduledAt: string, lock: string, schedules = false) {
+	const target = schedules ? "cc.CODIGO" : "c.CODIGO";
+	const source = schedules ? "campanhas_clientes cc JOIN clientes c ON c.CODIGO=cc.CLIENTE" : "clientes c";
+	const campaign = schedules ? "cc.CAMPANHA" : "c.COD_CAMPANHA";
 	const rows = await tx.execute<Row[]>(
-		`SELECT c.CODIGO AS customerId, h.*
-		 FROM clientes c JOIN campanhasxoperadores m ON m.CAMPANHA=c.COD_CAMPANHA
+		`SELECT ${target} AS customerId, h.*
+		 FROM ${source} JOIN campanhasxoperadores m ON m.CAMPANHA=${campaign}
 		 JOIN operadores o ON o.CODIGO=m.OPERADOR
 		 JOIN horarios h ON h.CODIGO=o.HORARIO
-		 JOIN campanhas ca ON ca.CODIGO=c.COD_CAMPANHA
-		 WHERE c.CODIGO IN (${marks(ids)}) AND c.OPERADOR <> -2
+		 JOIN campanhas ca ON ca.CODIGO=${campaign}
+		 WHERE ${target} IN (${marks(ids)}) AND c.OPERADOR <> -2
 		   AND DATE(ca.DATA_INI)<=DATE(?)
 		   AND o.ATIVO='SIM' AND o.NIVEL IN ('ATIVO','AMBOS','ADMIN')
 		   AND NOT EXISTS (SELECT 1 FROM excecoes_cidade e WHERE e.CIDADE=c.CIDADE${lock})
@@ -121,13 +168,13 @@ async function readPublicOperators(tx: TenantTransaction, ids: number[], schedul
 		   AND NOT EXISTS (SELECT 1 FROM excecoes_segmentos e WHERE e.SEGMENTO=c.SEGMENTO${lock})
 		   AND (NOT EXISTS (SELECT 1 FROM ddd_operadores d WHERE d.OPERADOR=o.CODIGO AND d.DDD IS NOT NULL${lock})
 		     OR EXISTS (SELECT 1 FROM ddd_operadores d WHERE d.OPERADOR=o.CODIGO
-		       AND d.DDD=CASE WHEN LENGTH(TRIM(c.FONE1))>=10 THEN LEFT(TRIM(c.FONE1),2) ELSE c.AREA1 END${lock}))
+		       AND d.DDD=${schedules ? "LEFT(cc.FONE1,2)" : "CASE WHEN LENGTH(TRIM(c.FONE1))>=10 THEN LEFT(TRIM(c.FONE1),2) ELSE c.AREA1 END"}${lock}))
 		   AND (NOT EXISTS (SELECT 1 FROM estados_operadores s WHERE s.OPERADOR=o.CODIGO AND s.ESTADO<>''${lock})
 		     OR c.ESTADO='' OR EXISTS (SELECT 1 FROM estados_operadores s WHERE s.OPERADOR=o.CODIGO AND s.ESTADO=c.ESTADO${lock}))
-		 ORDER BY c.CODIGO,o.CODIGO LIMIT 10001${lock}`,
+		 ORDER BY ${target},o.CODIGO${schedules ? "" : " LIMIT 10001"}${lock}`,
 		[...ids, scheduledAt.replace("T", " ")],
 	);
-	if (rows.length > 10000) return fail("UNAVAILABLE");
+	if (!schedules && rows.length > 10000) return fail("UNAVAILABLE");
 	const result = new Map<number, Row[]>();
 	for (const row of rows) {
 		const id = Number(row["customerId"]);
@@ -172,12 +219,19 @@ function receipt(operationId: string, row: ReceiptRow | undefined, hash?: string
 async function review(
 	tx: TenantTransaction, input: SelectionCommand, nunes: boolean, restricted: boolean, requestHash: string | null,
 ) {
-	const { action, destination, customerIds, scheduledAt } = input;
+	const { action, destination, scheduledAt } = input;
+	const scheduleIds = "scheduleIds" in input ? input.scheduleIds : [];
+	const initial = scheduleIds.length ? await readTemporarySchedules(tx, scheduleIds, "") : new Map<number, Row>();
+	const customerIds = "customerIds" in input ? input.customerIds :
+		[...new Set([...initial.values()].map(row => Number(row["CLIENTE"])))].sort((a, b) => a - b);
+	const targetIds = "customerIds" in input ? customerIds : scheduleIds;
+	const effective = (row: Row | undefined) => destination.kind === "current" && row?.["OPERADOR"] == null
+		? NaN : effectiveOperator(destination, row);
 	const writing = action === "confirm";
 	const sharedLock = writing ? " LOCK IN SHARE MODE" : "";
 	const sectorColumn = nunes ? ",SETOR" : "";
-	const first = await readCustomers(tx, customerIds, sectorColumn, "");
-	const targetOperators = [...new Set(customerIds.map(id => effectiveOperator(destination, first.get(id))).filter(isId))];
+	const first = customerIds.length ? await readCustomers(tx, customerIds, sectorColumn, "") : new Map<number, Row>();
+	const targetOperators = [...new Set(targetIds.map(id => effective(scheduleIds.length ? initial.get(id) : first.get(id))).filter(isId))];
 	const operatorIds = [...new Set([input.actorId, ...targetOperators])].sort((a, b) => a - b);
 	const operatorRows = await tx.execute<Row[]>(
 		`SELECT CODIGO,NOME,ATIVO,NIVEL,HORARIO${sectorColumn} FROM operadores
@@ -189,20 +243,51 @@ async function review(
 		const saved = await readReceipt(tx, input, input.operationId, " FOR UPDATE");
 		if (saved) return { saved: receipt(input.operationId, saved, requestHash!) } as const;
 	}
-	const customers = writing ? await readCustomers(tx, customerIds, sectorColumn, " FOR UPDATE") : first;
-	const campaignIds = [...new Set([...customers.values()].map(row => Number(row["COD_CAMPANHA"])).filter(isId))];
+	const customers = writing && customerIds.length ? await readCustomers(tx, customerIds, sectorColumn, " FOR UPDATE") : first;
+	const schedules = writing && scheduleIds.length ? await readTemporarySchedules(tx, scheduleIds, " FOR UPDATE") : initial;
+	const campaignIds = [...new Set(scheduleIds.length ? [...schedules.values()].map(row => Number(row["CAMPANHA"])) :
+		[...customers.values()].map(row => Number(row["COD_CAMPANHA"])))].filter(isId);
+	const validity = new Map<number, string>();
+	const reserved = new Set("activeScheduleIds" in input ? input.activeScheduleIds : []);
+	const originals = new Map<number, string>();
+	if (scheduleIds.length) {
+		if (!await reservationStorageAvailable(tx) || ("temporary" in input && !await reservationRuntimeEnabled(tx)))
+			return fail("UNAVAILABLE");
+		const ids = [...new Set([...schedules.values()].map(row => Number(row["OPERADOR"])).filter(isId))];
+		if (ids.length) for (const row of await tx.execute<Row[]>(
+			`SELECT CODIGO,NOME FROM operadores WHERE CODIGO IN (${marks(ids)})`, ids,
+		)) originals.set(Number(row["CODIGO"]), String(row["NOME"]));
+		const rows = await tx.execute<{ schedule_id: number; status: string }[]>(
+			`SELECT schedule_id,status FROM ${temporaryScheduleTable}
+			 WHERE schedule_id IN (${marks(scheduleIds)}) AND status IN ('active','review')${sharedLock}`, scheduleIds);
+		for (const row of rows) validity.set(Number(row.schedule_id), row.status);
+		const claims = await tx.execute<{ schedule_id: number }[]>(
+			`SELECT schedule_id FROM ${queueStorage(tx.tenant).reservations}
+			 WHERE schedule_id IN (${marks(scheduleIds)})${sharedLock}`, scheduleIds);
+		for (const claim of claims) reserved.add(Number(claim.schedule_id));
+		for (const active of await temporaryOpenCalls(tx, scheduleIds, sharedLock)) reserved.add(active);
+		const [legacy] = await tx.execute<Row[]>(
+			"SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='campanhas_clientes_validade'");
+		if (legacy) {
+			if (legacy["ENGINE"] !== "InnoDB") return fail("UNAVAILABLE");
+			const rows = await tx.execute<{ id: number }[]>(
+				`SELECT codigo_campanhaclientes AS id FROM campanhas_clientes_validade
+				 WHERE codigo_campanhaclientes IN (${marks(scheduleIds)}) AND COALESCE(FLG_PROCESSADO,'N') <> 'S'${sharedLock}`, scheduleIds);
+			for (const row of rows) validity.set(Number(row.id), "legacy");
+		}
+	}
 	const campaigns = campaignIds.length ? await tx.execute<Row[]>(
 		`SELECT ca.CODIGO,ca.NOME,ca.PAUSADA,ca.PAUSAR_AG_PUBLICA FROM campanhas ca
 		 WHERE ca.CODIGO IN (${marks(campaignIds)}) ORDER BY ca.CODIGO${sharedLock}`, campaignIds,
 	) : [];
 	const campaignById = new Map(campaigns.map(row => [Number(row["CODIGO"]), row]));
-	const occupied = await tx.execute<{ customerId: number }[]>(
+	const occupied = scheduleIds.length ? [] : await tx.execute<{ customerId: number }[]>(
 		`SELECT CLIENTE AS customerId FROM campanhas_clientes
 		 WHERE CLIENTE IN (${marks(customerIds)}) AND CONCLUIDO='NAO' LIMIT 10001${sharedLock}`, customerIds,
 	);
 	if (occupied.length > 10000) return fail("UNAVAILABLE");
 	const pending = new Set(occupied.map(row => Number(row.customerId)));
-	if (await reservationStorageAvailable(tx)) {
+	if (!scheduleIds.length && await reservationStorageAvailable(tx)) {
 		const claims = await tx.execute<{ customerId: number }[]>(
 			`SELECT cc.CLIENTE AS customerId FROM campanhas_clientes cc
 			 JOIN ${queueStorage(tx.tenant).reservations} r ON r.schedule_id=cc.CODIGO
@@ -221,18 +306,24 @@ async function review(
 	);
 	if (zones.length > 300) return fail("UNAVAILABLE");
 	const offsetByState = new Map(zones.map(row => [label(row["UF"], "").toUpperCase(), row["FUSOHORARIO"]]));
-	const canUsePublic = destination.kind === "public" && await publicAvailable(tx, restricted);
-	const publicOperators = canUsePublic ? await readPublicOperators(tx, customerIds, scheduledAt, sharedLock) : new Map<number, Row[]>();
+	const canUsePublic = (destination.kind === "public" || (scheduleIds.length > 0 && destination.kind === "current")) && await publicAvailable(tx, restricted);
+	const publicOperators = canUsePublic ? await readPublicOperators(tx, targetIds, scheduledAt, sharedLock, Boolean(scheduleIds.length)) : new Map<number, Row[]>();
 	const calendar = await readScheduleBatchCalendar(tx, scheduledAt, targetOperators, writing);
-	const rows = customerIds.map(customerId => {
+	const resolving = "resolveReview" in input;
+	const rows = targetIds.map(id => {
+		const schedule = schedules.get(id);
+		const customerId = scheduleIds.length ? Number(schedule?.["CLIENTE"]) : id;
+		const originalOperator = schedule?.["OPERADOR"] == null ? null : Number(schedule["OPERADOR"]);
+		const currentValidity = validity.get(id);
 		const customer = customers.get(customerId);
 		const visible = customer && (!restricted || Number(customer["SETOR"]) === input.sectorId);
 		const name = visible ? label(customer["RAZAO"], `Cliente #${customerId}`) : `Cliente #${customerId}`;
-		const campaignId = visible ? Number(customer["COD_CAMPANHA"]) : 0;
+		const campaignId = visible ? Number(scheduleIds.length ? schedule?.["CAMPANHA"] : customer["COD_CAMPANHA"]) : 0;
 		const campaign = campaignById.get(campaignId);
-		const operatorId = visible ? effectiveOperator(destination, customer) : NaN;
+		const operatorId = visible ? effective(scheduleIds.length ? schedule : customer) : NaN;
+		const publicDestination = operatorId === 0;
 		const operator = operators.get(operatorId);
-		const operatorAllowed = operator?.["ATIVO"] === "SIM" && (!restricted || Number(operator["SETOR"]) === input.sectorId);
+		const operatorAllowed = operator?.["ATIVO"] === "SIM" && (!scheduleIds.length || ["ATIVO","AMBOS","ADMIN"].includes(String(operator["NIVEL"]))) && (!restricted || Number(operator["SETOR"]) === input.sectorId);
 		const zone = offsetByState.get(label(customer?.["ESTADO"], "").toUpperCase());
 		const offset = visible && /^-?\d{1,2}$/.test(String(zone)) && Math.abs(Number(zone)) <= 23 ? Number(zone) : null;
 		const localTime = civilTime(scheduledAt) + (offset ?? 0) * 60 * minute;
@@ -240,43 +331,69 @@ async function review(
 		const phones = visible ? crmSchedulePhones(customer) : [];
 		let reason: string | null = null;
 		if (!visible) reason = "FORBIDDEN";
+		else if (scheduleIds.length && (!schedule || schedule["CONCLUIDO"] !== "NAO" ||
+			scheduleIsBusy(schedule) || reserved.has(id)))
+			reason = "SCHEDULE_BUSY";
+		else if (!resolving && schedule && String(schedule["scheduledAt"] ?? "").startsWith("0000-"))
+			reason = "SCHEDULE_INVALID_ORIGINAL";
+		else if (resolving ? currentValidity !== "review" : Boolean(currentValidity)) reason = "SCHEDULE_VALIDITY";
 		else if (customer["ATIVO"] !== "SIM") reason = "INACTIVE";
 		else if (pending.has(customerId)) reason = "PENDING";
 		else if (!campaign) reason = "CAMPAIGN";
 		else if (campaign["PAUSADA"] !== "NAO") reason = "CAMPAIGN_PAUSED";
-		else if (!phones[0]) reason = "NO_PHONE";
+		else if (scheduleIds.length ? String(schedule?.["FONE1"] ?? "").trim().length < 10 : !phones[0]) reason = "NO_PHONE";
 		else if (localAt === null) reason = "MISSING_TIME_ZONE";
-		else if (destination.kind === "public") {
+		else if (publicDestination && (destination.kind === "public" || scheduleIds.length)) {
 			if (!canUsePublic) reason = "PUBLIC_UNAVAILABLE";
 			else if (campaign["PAUSAR_AG_PUBLICA"] === "SIM" || campaign["PAUSAR_AG_PUBLICA"] === "S") reason = "PUBLIC_PAUSED";
 			else {
-				const windows = (publicOperators.get(customerId) ?? []).map(shift => calendar.evaluate(shift, null, offset));
+				const windows = (publicOperators.get(id) ?? []).map(shift => calendar.evaluate(shift, null, offset));
 				reason = windows.includes(null) ? null : windows.find(value => value !== "MISSING_SHIFT") ?? "NO_PUBLIC_OPERATOR";
 			}
 		} else if (!operatorAllowed) reason = "OPERATOR";
-		else reason = calendar.evaluate(shiftByOperator.get(operatorId), operatorId, offset);
+		else reason = calendar.evaluate(shiftByOperator.get(operatorId), operatorId, offset, schedule ? id : undefined);
 		return {
-			item: { customerId, name, campaign: campaign ? label(campaign["NOME"], `Campanha #${campaignId}`) : null,
-				destination: destination.kind === "public" ? "Agenda pública" :
+			item: { customerId: scheduleIds.length && !visible ? null : customerId,
+				name: visible || !scheduleIds.length ? name : `Ligação #${id}`,
+				...(scheduleIds.length ? { scheduleId: id, original: visible && schedule ? {
+					operator: originalOperator === 0 ? "Agenda pública" : originalOperator === null ? "Sem operador" :
+						label(originals.get(originalOperator), `Operador #${originalOperator}`),
+					scheduledAt: schedule["scheduledAt"], agenda: schedule["AGENDA"], order: schedule["ORDEM"],
+				} : null } : {}), campaign: campaign ? label(campaign["NOME"], `Campanha #${campaignId}`) : null,
+				destination: publicDestination ? "Agenda pública" :
 					operatorAllowed ? label(operator["NOME"], `Operador #${operatorId}`) : null,
 				localAt, reason },
-			campaignId, operatorId, customer,
+			campaignId, operatorId, customer, schedule,
 		};
 	});
 	return { rows } as const;
 }
 
-export async function runScheduleBatch(tx: TenantTransaction, input: ScheduleBatchCommand, key: string) {
+export async function runScheduleBatch(tx: TenantTransaction, input: ScheduleBatchCommand, key: string, creationEnabled = true) {
 	const nunes = tx.tenant === "nunes";
 	const restricted = nunes && input.sectorId !== 3;
 	const [actor] = await tx.execute<Row[]>(
 		`SELECT ATIVO,NIVEL${nunes ? ",SETOR" : ""} FROM operadores WHERE CODIGO=?`, [input.actorId],
 	);
 	authorize(actor, input, nunes);
-	if (input.action === "options") return { enabled: true, publicAvailable: await publicAvailable(tx, restricted) };
-	if (input.action === "receipt") return receipt(input.operationId, await readReceipt(tx, input, input.operationId));
+	if (input.action === "options") {
+		const [available] = input.includeTemporary && temporaryScheduleDestination(tx.tenant) ? await tx.execute<Row[]>(
+			"SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND ENGINE='InnoDB'",
+			[temporaryScheduleTable]) : [];
+		const temporaryReview = Boolean(available) && await reservationStorageAvailable(tx);
+		return { enabled: creationEnabled, publicAvailable: await publicAvailable(tx, restricted),
+			...(temporaryReview ? { temporaryReview, temporaryEnabled: temporaryScheduleEnabled(tx.tenant) &&
+				await reservationRuntimeEnabled(tx) } : {}) };
+	}
+	if (input.action === "review") return readTemporaryReviews(tx, input.after);
+	if (input.action === "receipt") {
+		const saved = receipt(input.operationId, await readReceipt(tx, input, input.operationId));
+		if (saved.status !== "applied" || !temporaryScheduleDestination(tx.tenant)) return saved;
+		const validity = await readTemporaryOutcomes(tx, input.operationId);
+		return validity.length ? { ...saved, validity } : saved;
+	}
 	const writing = input.action === "confirm";
-	const requestHash = writing ? createHash("sha256").update(JSON.stringify(input)).digest("hex") : null;
+	const requestHash = writing ? createHash("sha256").update(JSON.stringify({ ...input, ...("activeScheduleIds" in input ? { activeScheduleIds: undefined } : {}) })).digest("hex") : null;
 	if (writing) {
 		const stored = await readReceipt(tx, input, input.operationId);
 		if (stored) return receipt(input.operationId, stored, requestHash!);
@@ -287,29 +404,54 @@ export async function runScheduleBatch(tx: TenantTransaction, input: ScheduleBat
 	const eligible = rows.filter(row => row.item.reason === null);
 	const operationId = writing ? input.operationId : randomUUID();
 	const version = createHmac("sha256", key).update(JSON.stringify([
-		scheduleBatchOperation, tx.tenant, input.actorId, input.sectorId, operationId, input.scheduledAt, input.destination,
-		eligible.map(row => [row.item, row.campaignId, row.operatorId, row.customer]),
+		scheduleBatchOperation, tx.tenant, input.actorId, input.sectorId, operationId, input.scheduledAt, input.destination, "temporary" in input ? input.temporary : null, "resolveReview" in input,
+		eligible.map(row => [row.item, row.campaignId, row.operatorId, row.customer, row.schedule]),
 	])).digest("hex");
 	if (!writing) return { items: rows.map(row => row.item), operationId, version: eligible.length ? version : null };
 	if (eligible.length !== rows.length || input.version !== version) return fail("CHANGED");
+	if ("scheduleIds" in input) await checkTemporaryWrites(tx);
 	const triggers = await tx.execute<Row[]>(
 		`SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE()
 		 AND EVENT_OBJECT_TABLE IN ('campanhas_clientes', ?, ?) AND EVENT_MANIPULATION='INSERT' LIMIT 1`,
 		[receiptTable, scheduleBatchPublicTable],
 	);
 	if (triggers.length) return fail("UNAVAILABLE");
-	const items = [];
-	for (const row of eligible) {
-		const { customerId } = row.item;
-		const { scheduleId } = await insertManualSchedule(tx,
-			{ customerId, campaignId: row.campaignId, operatorId: row.operatorId, scheduledAt: input.scheduledAt }, row.customer!,
-		);
-		items.push({ customerId, scheduleId });
+	const items: { customerId: number; scheduleId: number }[] = [];
+	if ("scheduleIds" in input) {
+		const agenda = "temporary" in input && input.temporary.priority === "supervisor" ? -250 : 1;
+		if ("resolveReview" in input) await closeTemporarySchedule(tx, input.scheduleIds[0]!, input.actorId);
+		// Split statements to fit the transaction transport. The lot still commits as a unit.
+		const rowsPerStatement = 500;
+		for (let offset = 0; offset < eligible.length; offset += rowsPerStatement) {
+			const part = eligible.slice(offset, offset + rowsPerStatement);
+			if ("temporary" in input) {
+				await captureTemporarySchedules(tx, part.map(row => ({ schedule: row.schedule!, operatorId: row.operatorId })),
+					operationId, input.actorId, input.temporary.expiresOn, input.scheduledAt, agenda);
+			}
+			const scheduleIds = part.map(row => row.item.scheduleId!);
+			await tx.execute(
+				`UPDATE campanhas_clientes SET DT_AGENDAMENTO=?,AGENDA=?,ORDEM=0,
+				 OPERADOR=CASE CODIGO ${part.map(() => "WHEN ? THEN ?").join(" ")} END
+				 WHERE CODIGO IN (${marks(scheduleIds)})`,
+				[input.scheduledAt.replace("T", " "), agenda,
+					...part.flatMap(row => [row.item.scheduleId!, row.operatorId]), ...scheduleIds],
+			);
+			for (const row of part) items.push({ customerId: row.item.customerId!, scheduleId: row.item.scheduleId! });
+		}
+	} else {
+		for (const row of eligible) {
+			const customerId = row.item.customerId!;
+			const { scheduleId } = await insertManualSchedule(tx,
+				{ customerId, campaignId: row.campaignId, operatorId: row.operatorId, scheduledAt: input.scheduledAt }, row.customer!,
+			);
+			items.push({ customerId, scheduleId });
+		}
 	}
-	if (input.destination.kind === "public") {
+	if (input.destination.kind === "public" && !("temporary" in input)) {
+		const onConflict = "resolveReview" in input ? " ON DUPLICATE KEY UPDATE schedule_id=VALUES(schedule_id)" : "";
 		await tx.execute(
 			`INSERT INTO ${scheduleBatchPublicTable} (schedule_id,customer_id,operation_id)
-			 VALUES ${items.map(() => "(?,?,?)").join(",")}`,
+			 VALUES ${items.map(() => "(?,?,?)").join(",")}${onConflict}`,
 			items.flatMap(item => [item.scheduleId, item.customerId, operationId]),
 		);
 	}

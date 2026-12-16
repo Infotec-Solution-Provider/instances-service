@@ -24,10 +24,10 @@ export async function readScheduleBatchCalendar(
 		`SELECT CAST(DATA AS CHAR) AS date FROM feriados WHERE DATA BETWEEN ? AND ?${lock}`,
 		[civilText(date - day).slice(0, 10), civilText(Math.min(date + day, lastCivilSecond)).slice(0, 10)],
 	);
-	const appointments = new Map<number, number[]>();
+	const appointments = new Map<number, { id: number; at: number }[]>();
 	if (operatorIds.length) {
-		const rows = await tx.execute<{ operatorId: number; at: string }[]>(
-			`SELECT OPERADOR AS operatorId,CAST(DT_AGENDAMENTO AS CHAR) AS at FROM campanhas_clientes
+		const rows = await tx.execute<{ id: number; operatorId: number; at: string }[]>(
+			`SELECT CODIGO AS id,OPERADOR AS operatorId,CAST(DT_AGENDAMENTO AS CHAR) AS at FROM campanhas_clientes
 			 WHERE OPERADOR IN (${operatorIds.map(() => "?").join(",")}) AND (CONCLUIDO='NAO' OR CONCLUIDO IS NULL)
 			 AND DT_AGENDAMENTO>=? AND DT_AGENDAMENTO<=? LIMIT 30001${lock}`,
 			[...operatorIds, civilText(date - slotDuration).replace("T", " "),
@@ -39,7 +39,7 @@ export async function readScheduleBatchCalendar(
 			if (!Number.isFinite(at)) throw new TenantDatabaseError("TENANT_SCHEDULE_BATCH_UNAVAILABLE");
 			const operator = Number(row.operatorId);
 			const values = appointments.get(operator) ?? [];
-			values.push(at);
+			values.push({ id: Number(row.id), at });
 			appointments.set(operator, values);
 		}
 	}
@@ -51,11 +51,11 @@ export async function readScheduleBatchCalendar(
 	const limit = enabled(settings["BLOQ_LIMITE_AGENDAMENTO_DIA"]) ? Number(settings["LIMITE_AGENDAMENTO_DIA"]) || 0 : 0;
 	const countByOperator = new Map<number, number>();
 	return {
-		evaluate(shift: Row | undefined, operatorId: number | null, offsetHours: number | null): WindowReason | null {
+		evaluate(shift: Row | undefined, operatorId: number | null, offsetHours: number | null, scheduleId?: number): WindowReason | null {
 			const count = operatorId === null ? 0 : countByOperator.get(operatorId) ?? 0;
 			const result = evaluateScheduleWindow({
 				now, requested, offsetHours, ...allowedDays, shifts: enabledShifts(shift),
-				appointments: operatorId === null ? [] : appointments.get(operatorId) ?? [],
+				appointments: operatorId === null ? [] : (appointments.get(operatorId) ?? []).filter(item => item.id !== scheduleId).map(item => item.at),
 				dailyLimit: operatorId === null ? 0 : limit,
 				batch: { offsets: offsetHours === null ? [] : [offsetHours], count: count + 1 },
 			}, false);

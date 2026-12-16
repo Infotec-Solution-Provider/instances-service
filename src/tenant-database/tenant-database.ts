@@ -160,6 +160,7 @@ export class TenantDatabase {
 				this.config,
 				callback,
 				operation === scheduleBatchOperation ||
+					operation === "crm.schedule.temporaryExpire" ||
 					operation.startsWith("crm.catalog-ordering.") ||
 					operation === operationalLogOperation ||
 					operation === "crm.attendance.manual" ||
@@ -189,6 +190,7 @@ export class TenantDatabase {
 					operation === noActionConfirmOperation ||
 					operation === "crm.schedule.correct-result" ||
 					operation === scheduleBatchOperation ||
+					operation === "crm.schedule.temporaryExpire" ||
 					operation === "crm.campaign.repair" ||
 					operation === "crm.customer.write" ||
 					operation === batchWindowOperation ||

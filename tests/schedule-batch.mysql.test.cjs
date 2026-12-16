@@ -181,3 +181,125 @@ for (const port of isolatedMysqlPorts("SCHEDULE_BATCH_MYSQL_PORTS", [14355, 1438
     }
   });
 }
+
+const { expireTemporarySchedules, temporaryExpiryOperation } = require("../dist/tenant-database/schedule-temporary");
+const temporaryMigration = fs.readFileSync(path.join(__dirname, "../docs/sql/20261216-crm-schedule-temporary.sql"), "utf8");
+
+test("temporary batch rejects expiry before the scheduled day and invalid priority", () => {
+  const input = { ...pilot, action: "preview", scheduleIds: [1], scheduledAt: "2027-01-02T10:00:00",
+    destination: { kind: "operator", operatorId: 3 }, temporary: { expiresOn: "2027-01-02", priority: "supervisor" } };
+  assert.deepEqual(parseScheduleBatchCommand(input).temporary, input.temporary);
+  for (const temporary of [{ expiresOn: "2027-01-01", priority: "normal" },
+    { expiresOn: "2027-01-02", priority: "urgent" }, { expiresOn: "2027-01-2", priority: "normal" }]) {
+    assert.throws(() => parseScheduleBatchCommand({ ...input, temporary }), { code: "TENANT_SCHEDULE_BATCH_INVALID" });
+  }
+});
+
+for (const port of isolatedMysqlPorts("SCHEDULE_BATCH_MYSQL_PORTS", [14355, 14380])) {
+  test(`MySQL ${port}: temporary public queue, expiry, restore and review`, {
+    skip: process.env.RUN_SCHEDULE_BATCH_MYSQL !== "1",
+  }, async () => {
+    const connection = { host: "127.0.0.1", port, user: "root", password: "" };
+    const database = `schedule_temporary_${process.pid}_${Date.now()}`;
+    const admin = await mysql.createConnection({ ...connection, multipleStatements: true });
+    const db = new TenantDatabase(async tenant => ({ ...connection, database, tenant }), tenantDatabaseConfig({}), createTenantMysqlPool);
+    const tables = ["campanhas_clientes", "campanhas", "operadores"];
+    const signed = (payload) => {
+      const input = parseScheduleBatchCommand({ ...pilot, sectorId: null, ...payload });
+      return db.transaction("suprimaxxi", scheduleBatchOperation, scheduleBatchTables(input), tx => runScheduleBatch(tx, input, secret));
+    };
+    const clock = at => ({ tenant: "suprimaxxi", execute: (sql, params) => admin.execute(
+      sql.replaceAll("@inpulse_crm_transfer_at", admin.escape(at)).replaceAll("@inpulse_crm_utc_at", admin.escape(at)), params,
+    ).then(([rows]) => rows) });
+    const agenda = async (id) => (await admin.execute(
+      "SELECT OPERADOR,AGENDA,ORDEM,CAST(DT_AGENDAMENTO AS CHAR) AS scheduledAt FROM campanhas_clientes WHERE CODIGO=?", [id],
+    ))[0][0];
+    const expire = at => db.transaction("suprimaxxi", temporaryExpiryOperation, tables, tx =>
+      expireTemporarySchedules({ ...tx, execute: (sql, params) => tx.execute(
+        sql.replaceAll("@inpulse_crm_transfer_at", admin.escape(at)), params,
+      ) }),
+    ).then(result => result.counts);
+    try {
+      await admin.query(`CREATE DATABASE ${database}; USE ${database}; ${setup} ${migration} ${temporaryMigration}`);
+      await admin.query(`
+        CREATE TABLE telephony_runtime_policy (id INT PRIMARY KEY, enabled TINYINT) ENGINE=InnoDB;
+        INSERT INTO telephony_runtime_policy VALUES (1,1);
+        CREATE TABLE telephony_queue_reservations (schedule_id INT PRIMARY KEY) ENGINE=InnoDB;
+        CREATE TABLE campanhas_clientes_validade (
+          codigo_campanhaclientes INT PRIMARY KEY,FLG_PROCESSADO CHAR(1)
+        ) ENGINE=InnoDB;
+        INSERT INTO campanhasxoperadores VALUES (4,3),(5,3);
+        INSERT INTO campanhas_clientes (CODIGO,CLIENTE,CAMPANHA,OPERADOR,DT_AGENDAMENTO,CONCLUIDO,AGENDA,ORDEM,FONE1)
+          VALUES (101,10,4,2,'2020-01-03 11:00:00','NAO',-240,17,'11900000000'),
+          (102,11,5,2,'2020-01-03 12:00:00','NAO',1,4,'92900000000'),
+          (103,14,4,2,'2020-01-03 14:00:00','NAO',1,8,'11900000000'),
+          (104,15,4,3,'2020-01-03 15:00:00','NAO',1,9,'92900000000'),
+          (105,13,4,2,'2020-01-03 16:00:00','NAO',1,10,'11900000000');
+        INSERT INTO campanhas_clientes_validade VALUES (105,'N');
+      `);
+      const [[{ date, expired }]] = await admin.query("SELECT DATE_FORMAT(DATE_ADD(CURDATE(),INTERVAL 2 DAY),'%Y-%m-%d') AS date, DATE_FORMAT(DATE_ADD(CURDATE(),INTERVAL 3 DAY),'%Y-%m-%d') AS expired");
+      const selection = { scheduleIds: [101,102,103,104,105], scheduledAt: date + "T10:00:00",
+        destination: { kind: "public" }, temporary: { expiresOn: date, priority: "normal" } };
+      const preview = await signed({ ...selection, action: "preview" });
+      assert.deepEqual(preview.items.map(item => item.reason), [null,null,null,null,"SCHEDULE_VALIDITY"]);
+      assert.deepEqual(preview.items[0].original, { operator: "Operador", scheduledAt: "2020-01-03 11:00:00", agenda: -240, order: 17 });
+      const request = { ...selection, action: "confirm", scheduleIds: [101,102,103,104],
+        operationId: preview.operationId, version: preview.version };
+      await assert.rejects(signed({ ...request, activeScheduleIds: [101] }), { code: "TENANT_SCHEDULE_BATCH_CHANGED" });
+      const result = await signed(request);
+      assert.deepEqual(await signed({ ...request, activeScheduleIds: [101] }), result);
+      assert.deepEqual(await agenda(101), { OPERADOR: 0, AGENDA: 1, ORDEM: 0, scheduledAt: date + " 10:00:00" });
+      assert.equal((await admin.execute("SELECT OPERADOR FROM clientes WHERE CODIGO=10"))[0][0].OPERADOR, 2);
+      assert.deepEqual(await expire(date + " 23:59:59"), {});
+      const during = await selectDelphiQueueCandidate(clock(date + " 10:00:00"), 3);
+      assert.ok(during.candidate);
+      await admin.query("UPDATE campanhas_clientes SET CONCLUIDO='SIM',RESULTADO=7 WHERE CODIGO=102; UPDATE campanhas_clientes SET OPERADOR=9 WHERE CODIGO=103; UPDATE operadores SET ATIVO='NAO' WHERE CODIGO=3");
+      await admin.query("INSERT INTO telephony_queue_reservations VALUES (101)");
+      const after = await selectDelphiQueueCandidate(clock(expired + " 00:01:00"), 3);
+      assert.equal(after.candidate, null);
+      assert.deepEqual(await expire(expired + " 00:01:00"), { IN_PROGRESS: 1, closed: 1, changed: 1, review: 1 });
+      assert.equal((await agenda(101)).OPERADOR, 0);
+      await admin.query("DELETE FROM telephony_queue_reservations WHERE schedule_id=101");
+      assert.deepEqual(await expire(expired + " 00:03:00"), { restored: 1 });
+      assert.deepEqual(await agenda(101), { OPERADOR: 2, AGENDA: -240, ORDEM: 17, scheduledAt: "2020-01-03 11:00:00" });
+      assert.equal((await agenda(103)).OPERADOR, 9);
+      const review = await signed({ action: "review", after: 0 });
+      assert.deepEqual(review.items.map(item => [item.scheduleId,item.reason]), [[104,"ORIGINAL_OPERATOR"]]);
+      const resolve = { action: "preview", resolveReview: true, scheduleIds: [104],
+        scheduledAt: date + "T11:00:00", destination: { kind: "operator", operatorId: 2 } };
+      const resolution = await signed(resolve);
+      assert.equal(resolution.items[0].reason, null);
+      await signed({ ...resolve, action: "confirm", operationId: resolution.operationId, version: resolution.version });
+      assert.equal((await agenda(104)).OPERADOR, 2);
+      assert.deepEqual((await signed({ action: "review", after: 0 })).items, []);
+      await admin.query("UPDATE operadores SET ATIVO='SIM' WHERE CODIGO=3");
+      await admin.query(`INSERT INTO campanhas_clientes
+        (CODIGO,CLIENTE,CAMPANHA,OPERADOR,DT_AGENDAMENTO,CONCLUIDO,AGENDA,ORDEM,FONE1)
+        VALUES (106,10,4,0,'2020-01-06 09:00:00','NAO',-250,6,'11900000000')`);
+      const assigned = { ...selection, action: "preview", scheduleIds: [106], destination: { kind: "operator", operatorId: 3 },
+        temporary: { ...selection.temporary, priority: "supervisor" } };
+      const assignedPreview = await signed(assigned);
+      assert.equal(assignedPreview.items[0].reason, null);
+      await signed({ ...assigned, action: "confirm", operationId: assignedPreview.operationId, version: assignedPreview.version });
+      assert.equal((await agenda(106)).OPERADOR, 3);
+      assert.deepEqual(await expire(expired + " 00:04:00"), { restored: 1 });
+      assert.deepEqual(await agenda(106), { OPERADOR: 0, AGENDA: -250, ORDEM: 6, scheduledAt: "2020-01-06 09:00:00" });
+      const largeBatch = Array.from({ length: 1900 }, (_, i) => 1000 + i);
+      await admin.query(`INSERT INTO campanhas_clientes
+        (CODIGO,CLIENTE,CAMPANHA,OPERADOR,CONCLUIDO,AGENDA,ORDEM,FONE1) VALUES
+        ${largeBatch.map(id => `(${id},10,4,2,'NAO',1,0,'11900000000')`).join(",")}`);
+      const maximum = await signed({ ...selection, action: "preview", scheduleIds: largeBatch });
+      assert.ok(maximum.items.every(item => item.reason === null));
+      const fullBatch = await signed({ ...selection, action: "confirm", scheduleIds: largeBatch,
+        operationId: maximum.operationId, version: maximum.version });
+      assert.equal(fullBatch.items.length, largeBatch.length);
+      assert.ok(Buffer.byteLength(JSON.stringify(fullBatch.items)) > 65535);
+      const recovered = await signed({ action: "receipt", operationId: maximum.operationId });
+      assert.deepEqual(recovered.items.map(item => item.scheduleId), largeBatch);
+    } finally {
+      await db.close();
+      await admin.query(`DROP DATABASE IF EXISTS ${database}`);
+      await admin.end();
+    }
+  });
+}

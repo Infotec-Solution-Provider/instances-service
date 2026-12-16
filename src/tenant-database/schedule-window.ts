@@ -1,3 +1,4 @@
+import { recordTemporaryScheduleChange } from "./schedule-temporary";
 import { requireHolidaySchedulingAllowed } from "./schedule-holiday";
 import { TenantDatabaseError } from "./error";
 import { queueStorage, reservationStorageAvailable } from "../telephony-runtime/queue-reservation-store";
@@ -313,6 +314,7 @@ export async function writeWhatsappSchedule(tx: TenantTransaction, input: Whatsa
 			[input.operatorId, date, input.scheduleId, input.customerId],
 		);
 		if (result.affectedRows !== 1) return fail("CHANGED");
+		await recordTemporaryScheduleChange(tx, [input.scheduleId], "changed");
 		return { scheduleId: input.scheduleId };
 	}
 	const result = await tx.execute<{ affectedRows: number; insertId: number }>(
