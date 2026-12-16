@@ -1,5 +1,6 @@
 import type { TenantTransaction } from "../tenant-database/transaction";
 import { requireHolidaySchedulingAllowed } from "../tenant-database/schedule-holiday";
+import { requireScheduleWindow } from "../tenant-database/schedule-window";
 import { FinishV2Error, successorDate } from "../telephony-finish-v2/contract";
 import { successorOwner, validateSchedule } from "../telephony-finish-v2/finish";
 import { fail } from "./contract";
@@ -101,6 +102,9 @@ export async function createReservedLegacySuccessor(
 		const [target] = await tx.execute<Row[]>("SELECT ATIVO FROM operadores WHERE CODIGO=? FOR UPDATE", [owner.id]);
 		if (target?.["ATIVO"] !== "SIM") return fail("RESERVATION_CHANGED");
 	}
+	if (input.nextAt) await requireScheduleWindow(tx, {
+		customerId: Number(original["CLIENTE"]), operatorId: owner.id, scheduledAt: next,
+	});
 	try {
 		await validateSchedule(tx, params, customer, result, next, crmNow, owner.id, action);
 	} catch (error) {

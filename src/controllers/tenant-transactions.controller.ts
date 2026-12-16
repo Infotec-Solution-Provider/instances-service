@@ -5,6 +5,12 @@ import { correctScheduleResult, parseResultCorrection, resultCorrectionTables } 
 import { parseScheduleBatchCommand, runScheduleBatch, scheduleBatchEnabled, scheduleBatchOperation, scheduleBatchTables } from "../tenant-database/schedule-batch";
 import { createSchedule, parseScheduleCreate, scheduleCreateOperation, scheduleCreateTables } from "../tenant-database/schedule-create";
 import { holidayBlockedCode, requireHolidaySchedulingAllowed, scheduleHolidayEnabled, scheduleHolidayTables } from "../tenant-database/schedule-holiday";
+import {
+	batchWindowOperation, lockScheduleOperator, parseBatchWindowCommand, previewBatchWindow, requireGeneratedBatchWindow,
+	parseWindowCommand, previewScheduleWindow, requirePersistedScheduleWindow, scheduleWindowEnabled,
+	scheduleWindowOperation, whatsappScheduleOperation, windowTables, withWindowTables, writeWhatsappSchedule,
+} from "../tenant-database/schedule-window";
+import { disabledBatchWindow, disabledWindow } from "../tenant-database/schedule-window-rules";
 import { operationalLogOperation } from "../tenant-database/operational-log-retention";
 import { dispatchOperationalLogRetention, operationalLogErrorStatus } from "./operational-log-retention.controller";
 import { sharedInfotecConfigured } from "../services/shared-infotec-operational-log.service";
@@ -720,11 +726,31 @@ export function createTenantTransactionsRouter(
 				);
 				return res.json({ data });
 			}
+			if (req.body?.operation === batchWindowOperation) {
+				const command = parseBatchWindowCommand(req.body);
+				const instance = req.params["instance"]!;
+				if (!scheduleWindowEnabled(instance)) return res.json({ data: disabledBatchWindow });
+				const data = await database().transaction(instance, batchWindowOperation, windowTables,
+					tx => previewBatchWindow(tx, command));
+				return res.json({ data });
+			}
+			if (req.body?.operation === scheduleWindowOperation || req.body?.operation === whatsappScheduleOperation) {
+				const command = parseWindowCommand(req.body);
+				const instance = req.params["instance"]!;
+				if (!scheduleWindowEnabled(instance))
+					return "actorId" in command ? res.json({ data: disabledWindow })
+						: reject(403, "TENANT_SCHEDULE_WINDOW_DISABLED");
+				const data = "actorId" in command
+					? await database().transaction(instance, scheduleWindowOperation, windowTables, tx => previewScheduleWindow(tx, command))
+					: await database().transaction(instance, whatsappScheduleOperation, windowTables, tx => writeWhatsappSchedule(tx, command));
+				return res.json({ data });
+			}
 			if (req.body?.operation === scheduleCreateOperation) {
 				const command = parseScheduleCreate(req.body);
 				const instance = req.params["instance"]!;
 				const data = await database().transaction(
-					instance, scheduleCreateOperation, scheduleHolidayTables(instance, scheduleCreateTables, command.scheduledAt),
+					instance, scheduleCreateOperation, withWindowTables(instance,
+						scheduleHolidayTables(instance, scheduleCreateTables, command.scheduledAt), true),
 					tx => createSchedule(tx, command),
 				);
 				return res.status(201).json({ data });
@@ -794,7 +820,10 @@ export function createTenantTransactionsRouter(
 				try {
 					const command = parseFinishV2(req.body);
 					const instance = req.params["instance"]!;
-					const result = await database().transaction(instance, command.operation, scheduleHolidayTables(instance, command.reservationId ? [...finishV2Tables, "fones_campanha_cli"] : finishV2Tables, command.command.scheduleDate),
+					const tables = scheduleHolidayTables(instance, command.reservationId
+						? [...finishV2Tables, "fones_campanha_cli"] : finishV2Tables, command.command.scheduleDate);
+					const result = await database().transaction(instance, command.operation,
+						withWindowTables(instance, tables, !!command.command.scheduleDate),
 						async (tx) => {
 							try { return await finishTelephonyV2(tx, command, { afterFinish: afterTelephonyFinish }); }
 							catch(error) { if(error instanceof FinishV2Error) throw new TenantDatabaseError(`TENANT_${error.code}`); throw error; }
@@ -840,11 +869,18 @@ export function createTenantTransactionsRouter(
 			}
 			const batch = parseBatch(req.body);
 			const instance = req.params["instance"]!;
-			const scheduledAt = scheduleHolidayEnabled(instance) ? explicitBatchSchedule(batch) : undefined;
+			const guardWindow = scheduleWindowEnabled(instance);
+			const scheduledAt = scheduleHolidayEnabled(instance) || (guardWindow && batch.operation === "telephony.schedule.finish")
+				? explicitBatchSchedule(batch) : undefined;
+			const verifyBatch = guardWindow && batch.operation === "crm.campaign.generate";
+			const verifyWindow = guardWindow && (batch.operation === "telephony.schedule.edit" ||
+				(batch.operation === "telephony.schedule.finish" && !!scheduledAt));
+			const tables = scheduleHolidayTables(instance, batch.reservation
+				? [...new Set([...batch.tables, "clientes", "parametros", "fones_campanha_cli"])] : batch.tables, scheduledAt);
 			const result = await database().transaction(
 				instance,
 				batch.operation,
-				scheduleHolidayTables(instance, batch.reservation ? [...new Set([...batch.tables, "clientes", "parametros", "fones_campanha_cli"])] : batch.tables, scheduledAt),
+				withWindowTables(instance, tables, verifyWindow || verifyBatch),
 				async (tx) => {
 					let claim: QueueReservation | null = null;
 					let reservedSchedule: Record<string, any> | null = null;
@@ -920,6 +956,7 @@ export function createTenantTransactionsRouter(
 					// Serialize batches before evaluating progress subqueries. A repeated
 					// request must see the previous batch's committed audience and links.
 					if (batch.operation === "crm.campaign.generate") {
+						if (verifyBatch) await lockScheduleOperator(tx, batch.statements[1]!.params[2]);
 						const locked = await tx.execute<unknown[]>(
 							"SELECT CODIGO FROM campanhas WHERE CODIGO=? FOR UPDATE",
 							[batch.campaignId!],
@@ -1175,6 +1212,14 @@ export function createTenantTransactionsRouter(
 								);
 							historyId = result.insertId;
 						}
+						if (statementIndex === 1 && verifyBatch) {
+							await requireGeneratedBatchWindow(tx, batch.campaignId!, parameters, result.insertId, result.affectedRows);
+						}
+						if (statementIndex === 0 && verifyWindow && !batch.reservation) {
+							// The edit receipt carries the schedule id even for an operator-only update.
+							const scheduleId = batch.scheduleId ?? Number(batch.statements[1]?.params[2]);
+							await requirePersistedScheduleWindow(tx, scheduleId);
+						}
 						// Transport only acknowledgements, never driver metadata or SQL.
 						results.push({
 							affectedRows: result.affectedRows,
@@ -1258,6 +1303,10 @@ export function createTenantTransactionsRouter(
 			}
 			if (safe.code.startsWith("TENANT_OPERATIONAL_LOG_")) {
 				return reject(operationalLogErrorStatus(safe.code), safe.code, safe.outcome);
+			}
+			if (safe.code.startsWith("TENANT_SCHEDULE_WINDOW_")) {
+				const status = /_(FORBIDDEN|DISABLED)$/.test(safe.code) ? 403 : safe.code.endsWith("_UNAVAILABLE") ? 503 : 409;
+				return reject(status, safe.code, safe.outcome);
 			}
 			if (safe.code.startsWith("TENANT_SCHEDULE_CREATE_")) {
 				const status = safe.code.endsWith("_INVALID") ? 400

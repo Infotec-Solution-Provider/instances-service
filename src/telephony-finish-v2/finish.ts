@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { TenantTransaction } from "../tenant-database/transaction";
 import { requireHolidaySchedulingAllowed } from "../tenant-database/schedule-holiday";
+import { requirePersistedScheduleWindow } from "../tenant-database/schedule-window";
 import { lockTelephonyOperator } from "../telephony-runtime/runtime";
 import { delphiCandidatePhones, type DelphiQueueCandidate } from "../telephony-runtime/delphi-queue";
 import {
@@ -662,6 +663,8 @@ export async function finishTelephonyV2(
 			);
 	}
 	await recompose(tx, customer, result, params, actorId, now, claim && action === 1 ? successorScheduleId : null);
+	// Ownership can change during loyalty processing. Validate the final owner, not the caller.
+	if (c.scheduleDate && successorScheduleId) await requirePersistedScheduleWindow(tx, successorScheduleId);
 	if (c.survey) {
 		ack(
 			await tx.execute(
