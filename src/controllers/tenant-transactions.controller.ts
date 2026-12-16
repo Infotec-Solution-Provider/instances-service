@@ -1,5 +1,6 @@
 import { createManualAttendance, manualAttendanceTables, parseManualAttendance, readManualAttendance } from "../tenant-database/manual-attendance";
 import { correctScheduleResult, parseResultCorrection, resultCorrectionTables } from "../tenant-database/result-correction";
+import { parseScheduleBatchCommand, runScheduleBatch, scheduleBatchEnabled, scheduleBatchOperation, scheduleBatchTables } from "../tenant-database/schedule-batch";
 import { createSchedule, parseScheduleCreate, scheduleCreateOperation, scheduleCreateTables } from "../tenant-database/schedule-create";
 import { holidayBlockedCode, requireHolidaySchedulingAllowed, scheduleHolidayEnabled, scheduleHolidayTables } from "../tenant-database/schedule-holiday";
 import { operationalLogOperation } from "../tenant-database/operational-log-retention";
@@ -726,6 +727,23 @@ export function createTenantTransactionsRouter(
 				);
 				return res.status(201).json({ data });
 			}
+			if (req.body?.operation === scheduleBatchOperation) {
+				const instance = req.params["instance"]!;
+				const command = parseScheduleBatchCommand(req.body);
+				const databaseName = reviewedHomologCrmDatabase(instance);
+				const enabled = scheduleBatchEnabled(instance);
+				const receiptOnly = command.action === "receipt" && process.env["ADMIN_ENVIRONMENT"] === "homolog";
+				if (!databaseName || (!enabled && !receiptOnly)) {
+					if (command.action === "options") return res.json({ data: { enabled: false, publicAvailable: false } });
+					return reject(403, "TENANT_SCHEDULE_BATCH_DISABLED");
+				}
+				const data = await database().transaction(
+					instance, scheduleBatchOperation, scheduleBatchTables(command),
+					tx => runScheduleBatch(tx, command, key),
+					{ host: "127.0.0.1", port: 3306, database: databaseName },
+				);
+				return res.json({ data });
+			}
 			if (["crm.attendance.manual", "crm.attendance.manual.read"].includes(req.body?.operation)) {
 				const instance = req.params["instance"]!;
 				const expectedDatabase = reviewedHomologCrmDatabase(instance);
@@ -1231,6 +1249,12 @@ export function createTenantTransactionsRouter(
 				const status = safe.code.endsWith("_INVALID") ? 400
 					: safe.code.endsWith("_FORBIDDEN") ? 403
 					: safe.code.endsWith("_WRITE") ? 503 : 409;
+				return reject(status, safe.code, safe.outcome);
+			}
+			if (safe.code.startsWith("TENANT_SCHEDULE_BATCH_")) {
+				const status = safe.code.endsWith("_INVALID") ? 400
+					: safe.code.endsWith("_FORBIDDEN") ? 403
+					: safe.code.endsWith("_UNAVAILABLE") ? 503 : 409;
 				return reject(status, safe.code, safe.outcome);
 			}
 			if (req.body?.operation === administrationActionsOperation && safe.code.startsWith("TENANT_ADMINISTRATION_")) {
