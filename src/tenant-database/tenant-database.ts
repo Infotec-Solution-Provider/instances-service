@@ -1,3 +1,4 @@
+import { deactivationOperation } from "./user-deactivation-contract";
 import { TenantAdmission } from "./admission";
 import { TenantDatabaseConfig, tenantDatabaseConfig } from "./config";
 import {
@@ -165,6 +166,7 @@ export class TenantDatabase {
 					operation === "crm.satisfaction.question.write" ||
 					operation === "crm.administration.transfer" ||
 					operation === administrationActionsOperation ||
+					operation === deactivationOperation ||
 					operation === noActionOperation ||
 					operation === noActionConfirmOperation ||
 					operation === "crm.customer.write" ||
@@ -177,6 +179,7 @@ export class TenantDatabase {
 				operation === "crm.attendance.manual" ||
 					operation === "crm.administration.transfer" ||
 					operation === administrationActionsOperation ||
+					operation === deactivationOperation ||
 					operation === noActionConfirmOperation ||
 					operation === "crm.schedule.correct-result" ||
 					operation === "crm.campaign.repair" ||

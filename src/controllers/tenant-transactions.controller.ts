@@ -1,3 +1,5 @@
+import { deactivationTables, runDeactivation } from "../tenant-database/user-deactivation";
+import { deactivationOperation, parseDeactivation } from "../tenant-database/user-deactivation-contract";
 import { createManualAttendance, manualAttendanceTables, parseManualAttendance, readManualAttendance } from "../tenant-database/manual-attendance";
 import { correctScheduleResult, parseResultCorrection, resultCorrectionTables } from "../tenant-database/result-correction";
 import { createSchedule, parseScheduleCreate, scheduleCreateOperation, scheduleCreateTables } from "../tenant-database/schedule-create";
@@ -688,7 +690,7 @@ export function createTenantTransactionsRouter(
 				(req.body?.operation === "crm.customer.write" ||
 				req.body?.surveyQuestions
 					? 1_048_576
-					: 131_072)
+					: req.body?.operation === deactivationOperation ? 262_144 : 131_072)
 		)
 			return reject(413, "TENANT_TRANSACTION_TOO_LARGE");
 		const expected = createHmac("sha256", key)
@@ -782,7 +784,7 @@ export function createTenantTransactionsRouter(
 					return res.json({ data: result });
 				} catch (error) {
 					if (error instanceof FinishV2Error) return res.status(error.status).json({ code: `TENANT_${error.code}`, message: error.message, outcome: "NOT_COMMITTED" });
-					if(error instanceof TenantDatabaseError && error.code.startsWith("TENANT_TELEPHONY_FINISH")) return res.status(error.code.endsWith("INVALID")?400:error.code.endsWith("FORBIDDEN")?403:409).json({code:error.code,message:"Releia o atendimento e a configuração da empresa antes de finalizar.",outcome:error.outcome});
+					if(error instanceof TenantDatabaseError && error.code.startsWith("TENANT_TELEPHONY_FINISH")) return res.status(error.code.endsWith("INVALID")?400:error.code.endsWith("FORBIDDEN")?403:409).json({code:error.code,message:"Releia o atendimento e a configuraï¿½ï¿½o da empresa antes de finalizar.",outcome:error.outcome});
 					throw error;
 				}
 			}
@@ -810,6 +812,13 @@ export function createTenantTransactionsRouter(
 					(tx) => transferCustomers(tx, command),
 				);
 				return res.json({ data: result });
+			}
+			if (req.body?.operation === deactivationOperation) {
+				const instance = req.params["instance"]!;
+				const command = parseDeactivation(req.body);
+				const data = await database().transaction(instance, deactivationOperation,
+					deactivationTables, tx => runDeactivation(tx, command), queueDestination(instance));
+				return res.json({ data });
 			}
 			const batch = parseBatch(req.body);
 			const instance = req.params["instance"]!;
@@ -1222,6 +1231,11 @@ export function createTenantTransactionsRouter(
 				const status = safe.code.endsWith("_INVALID_REQUEST") ? 400
 					: safe.code.endsWith("_FORBIDDEN") ? 403
 					: /_(QUEUE_UNAVAILABLE|QUEUE_ORDER_MISSING|QUEUE_ORDER_INVALID|UNREVIEWED_TRIGGERS)$/.test(safe.code) ? 503 : 409;
+				return reject(status, safe.code, safe.outcome);
+			}
+			if (safe.code.startsWith("TENANT_USER_DEACTIVATION_")) {
+				const status = safe.code.endsWith("_FORBIDDEN") ? 403 : safe.code.endsWith("_NOT_FOUND") ? 404 :
+					safe.code.endsWith("_INVALID") ? 400 : safe.code.endsWith("_UNAVAILABLE") ? 503 : 409;
 				return reject(status, safe.code, safe.outcome);
 			}
 			if (safe.code.startsWith("TENANT_OPERATIONAL_LOG_")) {
