@@ -1,3 +1,4 @@
+import { geoFields, queueLocalTime } from "../geo/customer-time-zone";
 import type { TenantTransaction } from "../tenant-database/transaction";
 import { TenantDatabaseError } from "../tenant-database/error";
 import { fail, integer } from "./contract";
@@ -57,7 +58,7 @@ interface QueueConfig {
   order: string;
   representative: boolean;
   representativeDays: number;
-  timeZoneByState: boolean;
+  localTime: string | null;
   hasStatePriority: boolean;
   hasPublicAgendaPause: boolean;
   hasBatchPublic: boolean;
@@ -125,19 +126,17 @@ const operatorGeography = `(
   OR c_.ESTADO = ''
   OR EXISTS (SELECT 1 FROM estados_operadores s WHERE s.OPERADOR = ? AND s.ESTADO = c_.ESTADO)
 )`;
-const stateHours = `(COALESCE(c_.ESTADO, '') = '' OR EXISTS (
-  SELECT 1
-  FROM operadores actor
-  JOIN horarios turno ON turno.CODIGO = actor.HORARIO
-  CROSS JOIN uf
-  WHERE actor.CODIGO = ? AND uf.UF = c_.ESTADO
-    AND ADDTIME(TIME(?), TIME_FORMAT(CONCAT(uf.FUSOHORARIO, ':00:00'), '%H:%i:%s'))
-      BETWEEN TIME_FORMAT(turno.ENTRADA_1, '%H:%i:%s') AND TIME_FORMAT(turno.SAIDA_1, '%H:%i:%s')
-))`;
+function stateHours(localTime: string) {
+  return `EXISTS (
+    SELECT 1 FROM operadores actor
+    JOIN horarios turno ON turno.CODIGO = actor.HORARIO
+    WHERE actor.CODIGO = ? AND ${localTime} BETWEEN turno.ENTRADA_1 AND turno.SAIDA_1
+  )`;
+}
 
 const configurationSql = `SELECT DATE_FORMAT(${crmClock}, '%Y-%m-%d %H:%i:%s') AS referenceAt,
   settings.ORDERBY, settings.SEQUENCIADEORDENACAO, settings.ORDENACAO_APENAS_CIDADE,
-  settings.FUSO_HORARIO, actor.LIGA_REPRESENTANTE,
+  settings.FUSO_HORARIO, actor.LIGA_REPRESENTANTE, ${geoFields},
   EXISTS (SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE()
     AND TABLE_NAME = 'operadores' AND COLUMN_NAME = 'LIGA_REPRESENTANTE_DIAS') AS hasRepresentativeDays,
   EXISTS (SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE()
@@ -216,7 +215,7 @@ function candidateQuery(
     }
     if (phase === "q-1" || phase === "q0") where(`cc.AGENDA IN (${priorities})`);
     conditions.push(...campaignConditions(config, phase, "c"));
-    if (config.timeZoneByState) where(stateHours, actorId, config.referenceAt);
+    if (config.localTime) where(stateHours(config.localTime), actorId, config.referenceAt);
   }
   const order = phase === "q7" ? "cc.CODIGO DESC" : config.order;
   return {
@@ -254,7 +253,7 @@ async function readQueueConfig(
     : 0;
   return {
     referenceAt, order, representative, representativeDays,
-    timeZoneByState: string(row["FUSO_HORARIO"]) === "S",
+    localTime: string(row["FUSO_HORARIO"]) === "S" ? queueLocalTime("?", row) : null,
     hasStatePriority: Number(row["hasStatePriority"]) === 1,
     hasPublicAgendaPause: Number(row["hasPublicAgendaPause"]) === 1,
     hasBatchPublic: Number(row["hasBatchPublic"]) === 1,

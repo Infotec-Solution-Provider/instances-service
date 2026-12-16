@@ -725,7 +725,7 @@ for (const port of ports)
 					t.after(() => { if (previous == null) delete process.env[name]; else process.env[name] = previous; });
 				}
 				tx.tenant = "suprimaxxi";
-				await conn.query("ALTER TABLE clientes ADD ESTADO CHAR(2) DEFAULT 'AM'");
+				await conn.query("ALTER TABLE clientes ADD ESTADO CHAR(2) DEFAULT 'AM', ADD CIDADE VARCHAR(60)");
 				await conn.query("ALTER TABLE operadores ADD HORARIO INT DEFAULT 1");
 				await conn.query("ALTER TABLE parametros ADD AGENDA_FERIADO CHAR(3) DEFAULT 'NAO', ADD AGENDA_SABADO CHAR(3) DEFAULT 'SIM', ADD AGENDA_DOMINGO CHAR(3) DEFAULT 'SIM'");
 				await conn.query("CREATE TABLE uf (UF CHAR(2) PRIMARY KEY, FUSOHORARIO INT) ENGINE=InnoDB");

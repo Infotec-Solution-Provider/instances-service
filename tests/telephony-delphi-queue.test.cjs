@@ -175,6 +175,7 @@ async function checkDatabase(port) {
 
     await add(connection, 60, { assigned: -2, client: 2, agenda: -200, order: 0 });
     await connection.query("UPDATE operadores SET LIGA_REPRESENTANTE='SIM' WHERE CODIGO=7");
+    await connection.query("DROP TABLE uf");
     await connection.query("UPDATE parametros SET FUSO_HORARIO='S'");
     await connection.query("INSERT INTO prioridade_campanha VALUES (1,'RS','SIM','00:00:00','23:59:59')");
     const rep = await selectDelphiQueueCandidate(tx, 7, { finishedId: 10 });
@@ -190,6 +191,19 @@ async function checkDatabase(port) {
     await connection.query("SET @inpulse_crm_transfer_at = NOW() - INTERVAL 2 DAY");
     assert.equal((await selectDelphiQueueCandidate(tx, 7, { finishedId: 10 })).candidate, null);
     await connection.query("SET @inpulse_crm_transfer_at = NULL");
+    // 09:30 Brasília is 08:30 in Manaus but 07:30 in Eirunepé.
+    await connection.query("SET @inpulse_crm_transfer_at = TIMESTAMP(CURDATE(), '09:30:00')");
+    await connection.query("UPDATE horarios SET ENTRADA_1='08:00:00',SAIDA_1='18:00:00'");
+    await connection.query("ALTER TABLE clientes ADD COD_MUNICIPIO_IBGE INT");
+    await connection.query("CREATE TABLE crm_municipalities(id INT PRIMARY KEY, name VARCHAR(70), uf CHAR(2)) ENGINE=InnoDB");
+    await connection.query("INSERT INTO crm_municipalities VALUES(1301407,'Eirunepe','AM')");
+    const pick = async () => (await selectDelphiQueueCandidate(tx, 7, { finishedId: 10 })).candidate;
+    await connection.query("UPDATE clientes SET ESTADO='AM',CIDADE='Manaus' WHERE CODIGO=1");
+    assert.equal((await pick())?.row.CODIGO, 20);
+    await connection.query("UPDATE clientes SET ESTADO=NULL,CIDADE=NULL,COD_MUNICIPIO_IBGE=1301407 WHERE CODIGO=1");
+    assert.notEqual((await pick())?.row.CODIGO, 20);
+    await connection.query("UPDATE clientes SET COD_MUNICIPIO_IBGE=NULL WHERE CODIGO=1");
+    assert.equal((await pick())?.row.CODIGO, 20);
     await connection.query("UPDATE parametros SET ORDERBY=NULL");
     await assert.rejects(selectDelphiQueueCandidate(tx, 7), error => {
       assert(error instanceof DelphiQueueSelectionError);

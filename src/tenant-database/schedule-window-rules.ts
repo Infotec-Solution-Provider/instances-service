@@ -9,6 +9,7 @@ export type WindowReason = "PAST" | "CUSTOMER_HOURS" | "OPERATOR_HOURS" | "OCCUP
 	"DAILY_LIMIT" | "HOLIDAY" | "WEEKEND" | "DAY_LIMIT" | "MISSING_TIME_ZONE" | "MISSING_SHIFT";
 
 export interface WindowResult {
+	fallbackCount?: number;
 	enabled: boolean;
 	allowed: boolean;
 	reason: WindowReason | null;
@@ -18,7 +19,7 @@ export interface WindowResult {
 	nextCustomerAt: string | null;
 }
 
-export type BatchWindowResult = Pick<WindowResult, "enabled" | "allowed" | "reason" | "nextAt"> & { offsets: number[] };
+export type BatchWindowResult = Pick<WindowResult, "enabled" | "allowed" | "reason" | "nextAt" | "fallbackCount"> & { offsets: number[] };
 export const disabledBatchWindow: BatchWindowResult = {
 	enabled: false, allowed: true, reason: null, nextAt: null, offsets: [],
 };
