@@ -159,6 +159,7 @@ for (const port of isolatedMysqlPorts("SCHEDULE_BATCH_MYSQL_PORTS", [14355, 1438
       assert.equal(Number((await queueAt(nextDay + " 10:00:00", 3)).candidate.row.CODIGO), publicResult.items[0].scheduleId);
       await admin.query("UPDATE campanhas SET PAUSAR_AG_PUBLICA='SIM' WHERE CODIGO=4");
       assert.equal((await queueAt(nextDay + " 10:00:00", 3)).candidate, null);
+      assert.equal(await queueAt(nextDay + " 10:00:00", 3, true), null);
       await admin.query("UPDATE campanhas SET PAUSAR_AG_PUBLICA='NAO' WHERE CODIGO=4");
       const claimed = await queueAt(nextDay + " 10:00:00", 3, true);
       assert.equal(claimed.branch, "q2");

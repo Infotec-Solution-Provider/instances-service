@@ -58,6 +58,7 @@ interface QueueConfig {
   representativeDays: number;
   timeZoneByState: boolean;
   hasStatePriority: boolean;
+  hasPublicAgendaPause: boolean;
   hasBatchPublic: boolean;
 }
 
@@ -137,6 +138,8 @@ const configurationSql = `SELECT DATE_FORMAT(${crmClock}, '%Y-%m-%d %H:%i:%s') A
   settings.FUSO_HORARIO, actor.LIGA_REPRESENTANTE,
   EXISTS (SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE()
     AND TABLE_NAME = 'operadores' AND COLUMN_NAME = 'LIGA_REPRESENTANTE_DIAS') AS hasRepresentativeDays,
+  EXISTS (SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE()
+    AND TABLE_NAME = 'campanhas' AND COLUMN_NAME = 'PAUSAR_AG_PUBLICA') AS hasPublicAgendaPause,
   EXISTS (SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()
     AND TABLE_NAME = 'prioridade_campanha') AS hasStatePriority,
   EXISTS (SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()
@@ -148,6 +151,15 @@ WHERE actor.CODIGO = ? LIMIT 1`;
 
 function string(value: unknown): string {
   return typeof value === "string" ? value : Buffer.isBuffer(value) ? value.toString("utf8") : "";
+}
+
+function campaignConditions(config: QueueConfig, phase: DelphiQueueStage, alias: string) {
+  const conditions: string[] = [];
+  if (phase === "q1" || phase === "q2") conditions.push(`${alias}.PAUSADA = 'NAO'`);
+  if (config.hasPublicAgendaPause && (phase === "q0" || phase === "q2")) {
+    conditions.push(`COALESCE(${alias}.PAUSAR_AG_PUBLICA, 'NAO') NOT IN ('SIM', 'S')`);
+  }
+  return conditions;
 }
 
 function candidateQuery(
@@ -176,11 +188,9 @@ function candidateQuery(
       where("DATE(c.DATA_INI) <= DATE(?)", config.referenceAt);
       where(member, actorId);
       where(operatorGeography, actorId, actorId, actorId, actorId);
-      if (phase === "q2" && config.hasBatchPublic) {
-        const batchItem = `EXISTS (SELECT 1 FROM ${scheduleBatchPublicTable} bi
-          WHERE bi.schedule_id=cc.CODIGO AND bi.customer_id=cc.CLIENTE)`;
-        const open = "COALESCE(c.PAUSAR_AG_PUBLICA, 'NAO') NOT IN ('SIM','S')";
-        where(batchPublicFallback ? `(${batchItem} AND ${open})` : `(${open} OR NOT ${batchItem})`);
+      if (batchPublicFallback) {
+        where(`EXISTS (SELECT 1 FROM ${scheduleBatchPublicTable} bi
+          WHERE bi.schedule_id=cc.CODIGO AND bi.customer_id=cc.CLIENTE)`);
       }
     } else if (config.representative) {
       // q1's preliminary SELECT can only add the same membership predicate
@@ -196,7 +206,7 @@ function candidateQuery(
       where("cc.OPERADOR = ?", actorId);
     }
     if (phase === "q-1" || phase === "q0") where(`cc.AGENDA IN (${priorities})`);
-    else where("c.PAUSADA = 'NAO'");
+    conditions.push(...campaignConditions(config, phase, "c"));
     if (config.timeZoneByState) where(stateHours, actorId, config.referenceAt);
   }
   const order = phase === "q7" ? "cc.CODIGO DESC" : config.order;
@@ -237,6 +247,7 @@ async function readQueueConfig(
     referenceAt, order, representative, representativeDays,
     timeZoneByState: string(row["FUSO_HORARIO"]) === "S",
     hasStatePriority: Number(row["hasStatePriority"]) === 1,
+    hasPublicAgendaPause: Number(row["hasPublicAgendaPause"]) === 1,
     hasBatchPublic: Number(row["hasBatchPublic"]) === 1,
   };
 }
@@ -310,12 +321,17 @@ export async function acquireDelphiQueueCandidate(
   for (const { stage, batchPublicFallback } of queuePasses(config)) {
     if (stage === "q7") continue;
     const { sql: candidate, params: selectionParams } = candidateQuery(actorId, config, stage, exclusions, claimProjection, batchPublicFallback);
+    const currentCampaignConditions = campaignConditions(config, stage, "current_campaign");
+    const currentCampaignJoin = currentCampaignConditions.length
+      ? `\nSTRAIGHT_JOIN campanhas AS current_campaign ON current_campaign.CODIGO = chosen.CAMPANHA
+  AND ${currentCampaignConditions.join("\n  AND ")}`
+      : "";
     // LIMIT materializes the chosen snapshot. Join the customer before taking the schedule lock.
     // LAST_INSERT_ID(expr) reports the chosen ID and original zero/NULL in this UPDATE's OK packet.
     const sql = `UPDATE (
 ${candidate}
 ) AS chosen
-STRAIGHT_JOIN clientes AS current_customer ON current_customer.CODIGO = chosen.CLIENTE AND current_customer.ATIVO = 'SIM'
+STRAIGHT_JOIN clientes AS current_customer ON current_customer.CODIGO = chosen.CLIENTE AND current_customer.ATIVO = 'SIM'${currentCampaignJoin}
 STRAIGHT_JOIN campanhas_clientes AS current_schedule ON current_schedule.CODIGO = chosen.CODIGO
 SET current_schedule.CONCLUIDO = 'SIM',
     current_schedule.OPERADOR_LIGACAO = IF(
