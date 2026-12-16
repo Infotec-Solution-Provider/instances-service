@@ -123,6 +123,40 @@ for (const port of ports) test(`claim, replay e finalização de reserva no MySQ
     assert.equal(blocked.blockedCode, "TENANT_TELEPHONY_QUEUE_ORDER_MISSING");
     assert.deepEqual(blocked.templates.map(item => item.purpose), ["ordering"]);
     assert.deepEqual(blocked.templates[0].params, [7]);
+    await admin.query(`INSERT INTO campanhas_clientes
+      (CODIGO,CLIENTE,CAMPANHA,OPERADOR,OPERADOR_LIGACAO,CONCLUIDO,DT_AGENDAMENTO,AGENDA,ORDEM,FONE1)
+      VALUES (104,2,1,7,NULL,'NAO',NOW()+INTERVAL 2 DAY,1,4,'5133334444'),
+             (105,2,1,7,0,'NAO',NOW()+INTERVAL 1 DAY,1,3,'5133330000'),
+             (106,2,1,7,0,'NAO',NOW()+INTERVAL 1 DAY,1,2,NULL)`);
+    await assert.rejects(command("reserve", 8, { operationId: randomUUID(), scheduleId: 104 }),
+      { code: "TENANT_TELEPHONY_SCHEDULE_UNAVAILABLE" });
+    await assert.rejects(command("reserve", 7, { operationId: randomUUID(), scheduleId: 106 }),
+      { code: "TENANT_TELEPHONY_SCHEDULE_WITHOUT_PHONE" });
+    await admin.query("UPDATE campanhas_clientes SET DATA_HORA_LIG=NOW() WHERE CODIGO=105");
+    await assert.rejects(command("reserve", 7, { operationId: randomUUID(), scheduleId: 105 }),
+      { code: "TENANT_TELEPHONY_SCHEDULE_UNAVAILABLE" });
+    await admin.query("UPDATE campanhas_clientes SET DATA_HORA_LIG=NULL WHERE CODIGO=105");
+    await admin.query("UPDATE campanhas SET PAUSADA='SIM' WHERE CODIGO=1");
+    await assert.rejects(command("reserve", 7, { operationId: randomUUID(), scheduleId: 104 }),
+      { code: "TENANT_TELEPHONY_SCHEDULE_UNAVAILABLE" });
+    await admin.query("UPDATE campanhas_clientes SET AGENDA=-280 WHERE CODIGO=104");
+    const selectedId = randomUUID();
+    const selected = await command("reserve", 7, { operationId: selectedId, scheduleId: 104 });
+    assert.equal(selected.branch, "agenda");
+    assert.equal(selected.schedule.CODIGO, 104);
+    assert.equal(selected.schedule.OPERADOR_LIGACAO, 7);
+    assert.equal((await command("reserve", 7, { operationId: selectedId, scheduleId: 104 })).reservationId, selected.reservationId);
+    await assert.rejects(command("reserve", 7, { operationId: randomUUID(), scheduleId: 105 }),
+      { code: "TENANT_TELEPHONY_RESERVATION_CHANGED" });
+    assert.deepEqual((await admin.query("SELECT CODIGO,CONCLUIDO FROM campanhas_clientes WHERE CODIGO IN (41,105,106) ORDER BY CODIGO"))[0],
+      [{ CODIGO: 41, CONCLUIDO: "NAO" }, { CODIGO: 105, CONCLUIDO: "NAO" }, { CODIGO: 106, CONCLUIDO: "NAO" }]);
+    await command("release", 7, { operationId: randomUUID(), reservationId: selected.reservationId });
+    assert.deepEqual((await admin.query("SELECT CONCLUIDO,OPERADOR_LIGACAO FROM campanhas_clientes WHERE CODIGO=104"))[0],
+      [{ CONCLUIDO: "NAO", OPERADOR_LIGACAO: null }]);
+    assert.equal((await command("reserve", 7, { operationId: selectedId, scheduleId: 104 })).schedule, null);
+    await admin.query("DELETE FROM campanhas_clientes WHERE CODIGO BETWEEN 104 AND 106");
+    await admin.query("DELETE FROM telephony_queue_operations WHERE actor_id=7");
+    await admin.query("UPDATE campanhas SET PAUSADA='NAO' WHERE CODIGO=1");
     await admin.query("UPDATE parametros SET ORDERBY='cc.ordem'");
     assert.equal((await command("preview", 7)).schedule.CODIGO, 41);
     assert.equal((await command("currentReservation", 7)).schedule, null);

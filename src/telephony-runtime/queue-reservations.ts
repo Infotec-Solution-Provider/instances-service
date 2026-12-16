@@ -4,7 +4,7 @@ import type { TenantDatabase } from "../tenant-database/tenant-database";
 import type { TenantTransaction } from "../tenant-database/transaction";
 import { fail, integer, uuid, type RuntimeCommand } from "./contract";
 import {
-	DelphiQueueSelectionError, acquireDelphiQueueCandidate, loadDelphiQueueSchedule, selectDelphiQueueCandidate,
+	DelphiQueueSelectionError, acquireDelphiQueueCandidate, acquirePersonalSchedule, loadDelphiQueueSchedule, selectDelphiQueueCandidate,
 } from "./delphi-queue";
 import { executeQueueStatement, type QueueSqlStatement } from "./queue-sql-trace";
 import { executeReservedLegacyCall } from "./reserved-legacy-call";
@@ -202,10 +202,12 @@ async function writeOperation(tx: TenantTransaction, id: string, actorId: number
 async function reserve(
 	tx: TenantTransaction, actorId: number, actor: Row, input: Record<string, unknown>, state: Row | null,
 ) {
-	only(input, ["operationId", "finishedId"]);
+	only(input, ["operationId", "finishedId", "scheduleId"]);
 	const operationId = uuid(input["operationId"]);
 	const finishedId = integer(input["finishedId"], true);
-	const hash = operationSignature("reserve", finishedId);
+	const scheduleId = integer(input["scheduleId"], true);
+	if (finishedId && scheduleId) return fail("INVALID_REQUEST");
+	const hash = scheduleId ? operationSignature("reserve-personal", scheduleId) : operationSignature("reserve", finishedId);
 	const receipt = await readOperation(tx, operationId, actorId, hash);
 	const current = await lockQueueReservation(tx, actorId);
 	if (receipt) {
@@ -219,6 +221,7 @@ async function reserve(
 		if (state && !["available", "pending"].includes(String(state["state"]))) return fail("PAUSED");
 		const view = await findCurrent(tx, actorId, current, templates);
 		if (view.schedule) {
+			if (scheduleId && Number(view.schedule.CODIGO) !== scheduleId) return fail("RESERVATION_CHANGED");
 			await writeOperation(tx, operationId, actorId, hash, { reservationId: current.reservation_id });
 			return view;
 		}
@@ -229,7 +232,9 @@ async function reserve(
 		const excludedIds: number[] = current ? [current.schedule_id] : [];
 		let candidate;
 		try {
-			candidate = await acquireDelphiQueueCandidate(tx, actorId, templates, { ...(finishedId ? { finishedId } : {}), excludedIds });
+			candidate = scheduleId
+				? await acquirePersonalSchedule(tx, actorId, scheduleId, templates)
+				: await acquireDelphiQueueCandidate(tx, actorId, templates, { ...(finishedId ? { finishedId } : {}), excludedIds });
 		} catch (error) {
 			return orderBlocked(error);
 		}
@@ -249,7 +254,7 @@ async function reserve(
 		 VALUES (?,?,?,?,?,?,?,?,?,?,UTC_TIMESTAMP())`;
 		await executeQueueStatement(tx, templates, "details", insert, [id, actorId, reservationId, historyId, created, row.OPERADOR,
 			candidate.originalConcluded, candidate.originalOperatorCall, row.RESULTADO, branch]);
-		await markInterruptedAttempts(tx, row, templates);
+		if (!scheduleId) await markInterruptedAttempts(tx, row, templates);
 		await writeOperation(tx, operationId, actorId, hash, { reservationId });
 		return { schedule: row, reservationId, branch, resumed: branch === "q7", templates };
 	});

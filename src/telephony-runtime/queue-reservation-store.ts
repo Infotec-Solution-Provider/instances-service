@@ -5,7 +5,7 @@ import { fail } from "./contract";
 export const reservationTable = "telephony_queue_reservations";
 const operationTable = "telephony_queue_operations";
 
-export type QueueBranch = "q7" | "q-1" | "q0" | "q1" | "q2" | "redial";
+export type QueueBranch = "q7" | "q-1" | "q0" | "q1" | "q2" | "redial" | "agenda";
 type RecordRow = Record<string, any>;
 
 export interface QueueReservation {
