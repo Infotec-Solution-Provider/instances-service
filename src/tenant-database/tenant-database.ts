@@ -72,9 +72,9 @@ export class TenantDatabase {
 			tenant.length > 191 ||
 			!/^[a-z][a-z0-9_.-]{0,63}$/i.test(operation) ||
 			!tables.length ||
-			// Finish V2 can also lock current phones, holidays, shifts and the UF catalog.
+			// Finish V2 can also lock current phones, holidays and shifts.
 			tables.length > (operation === "telephony.schedule.finish.v2"
-				? 34 + Number(tables.includes("uf")) + Number(tables.includes("horarios")) : 32) ||
+				? 34 + Number(tables.includes("horarios")) : 32) ||
 			tables.some((table) => !/^[a-z][a-z0-9_]{0,63}$/i.test(table) &&
 				!(operation === operationalLogOperation && operationalLogTables.includes(table)))
 		) {

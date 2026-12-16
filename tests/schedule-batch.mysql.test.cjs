@@ -24,8 +24,6 @@ const setup = `
     ORDERBY VARCHAR(80),SEQUENCIADEORDENACAO VARCHAR(80),ORDENACAO_APENAS_CIDADE CHAR(1),FUSO_HORARIO CHAR(1)) ENGINE=InnoDB;
   INSERT INTO parametros VALUES (1,'SIM','SIM','NAO',40,'S',2,'cc.Agenda',NULL,'N','N');
   CREATE TABLE feriados (DATA DATE PRIMARY KEY) ENGINE=InnoDB;
-  CREATE TABLE uf (UF CHAR(2) PRIMARY KEY,FUSOHORARIO INT) ENGINE=InnoDB;
-  INSERT INTO uf VALUES ('SP',0),('AM',-1);
   CREATE TABLE campanhas (CODIGO INT PRIMARY KEY,NOME VARCHAR(60),PAUSADA CHAR(3),PAUSAR_AG_PUBLICA CHAR(3),DATA_INI DATETIME) ENGINE=InnoDB;
   INSERT INTO campanhas VALUES (4,'Campanha 4','NAO','NAO','2020-01-01'),(5,'Campanha 5','NAO','NAO','2020-01-01');
   CREATE TABLE clientes (CODIGO INT PRIMARY KEY,ATIVO CHAR(3),OPERADOR INT,COD_CAMPANHA INT,RAZAO VARCHAR(50),
@@ -91,6 +89,12 @@ for (const port of isolatedMysqlPorts("SCHEDULE_BATCH_MYSQL_PORTS", [14355, 1438
       assert.deepEqual(initial.items.map(item => item.reason), [null, null, "PENDING", "FORBIDDEN", "DAILY_LIMIT"]);
       assert.equal(initial.items[1].localAt, nextDay + "T09:00:00");
       assert.equal(initial.items[3].name, "Cliente #13");
+      await admin.query("UPDATE clientes SET ESTADO=NULL,CIDADE=NULL WHERE CODIGO=11");
+      const fallback = (await preview([11])).items[0];
+      assert.equal(fallback.fallbackCount, 1);
+      assert.equal(fallback.localAt, nextDay + "T10:00:00");
+      assert.equal(fallback.reason, null);
+      await admin.query("UPDATE clientes SET ESTADO='AM',CIDADE='Manaus' WHERE CODIGO=11");
       assert.equal(initial.items[1].campaign, "Campanha 5");
       assert.equal((await preview([11], { scheduledAt: nextDay + "T08:00:00" })).items[0].reason, "CUSTOMER_HOURS");
       await admin.query("INSERT INTO feriados VALUES (?)", [nextDay]);

@@ -128,7 +128,8 @@ test("activation requires homolog and the allowlisted company, with strict comma
 	assert.equal(scheduleWindowEnabled("suprimaxxi"), true);
 	assert.equal(scheduleWindowEnabled("third"), false);
 	const tables = withWindowTables("infotec", [...finishV2Tables, "fones_campanha_cli"], true);
-	assert.equal(tables.length, 36);
+	assert.equal(tables.length, 35);
+	assert.equal(tables.includes("uf"), false);
 	assert.ok(windowTables.every(table => tables.includes(table)));
 	process.env.ADMIN_ENVIRONMENT = "production";
 	assert.equal(scheduleWindowEnabled("infotec"), false);
@@ -164,7 +165,7 @@ test("generated batches exclude actual keys even with gaps and reject ambiguous 
 	}));
 	const tx = { tenant: "infotec", execute(sql, params) {
 		if (sql.startsWith("SELECT CODIGO,CLIENTE,OPERADOR")) return rows;
-		if (sql.startsWith("SELECT uf.FUSOHORARIO")) return [-1, -2, -1].map(FUSOHORARIO => ({ FUSOHORARIO }));
+		if (sql.includes("AS geoOffset FROM clientes cli")) return [-1, -2, -1].map(geoOffset => ({ geoOffset }));
 		return source.tx.execute(sql, params);
 	} };
 	assert.deepEqual(await previewBatchWindow(tx, batch), {
@@ -198,7 +199,7 @@ function repository(options = {}) {
 			if (sql.includes("information_schema.TABLES")) return [{ ENGINE: "InnoDB" }];
 			if (sql.startsWith("SELECT schedule_id FROM homolog_p03_telephony_queue_reservations")) return options.claim ? [{ schedule_id: 11 }] : [];
 			if (sql.startsWith("SELECT CODIGO FROM operadores")) return sql.includes("AGENDAMENTO_SUPERVISOR") && !options.delegate ? [] : [{ CODIGO: 5 }];
-			if (sql.startsWith("SELECT uf.FUSOHORARIO")) return options.inactive ? [] : [{ FUSOHORARIO: -1 }];
+			if (sql.includes("AS geoOffset FROM clientes cli")) return options.inactive ? [] : [{ geoOffset: -1 }];
 			if (sql.startsWith("SELECT h.*")) return [hours];
 			if (sql.startsWith("SELECT AGENDA_SABADO")) return [{ crmNow: "2026-12-15 08:45:00" }];
 			if (sql.startsWith("SELECT CAST(DATA AS CHAR)")) return [];

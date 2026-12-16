@@ -1,3 +1,4 @@
+import { customerOffsetSql } from "./schedule-window";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import { reservationRuntimeEnabled, reservationStorageAvailable, queueStorage } from "../telephony-runtime/queue-reservation-store";
 import { crmSchedulePhones, insertManualSchedule } from "./schedule-create";
@@ -12,7 +13,7 @@ import type { TenantTransaction } from "./transaction";
 export const scheduleBatchOperation = "crm.schedule.batchCreate";
 const receiptTable = "crm_schedule_batch_receipts";
 export const scheduleBatchPublicTable = "crm_schedule_batch_public_items";
-const calendarTables = ["clientes", "operadores", "campanhas", "campanhas_clientes", "parametros", "feriados", "horarios", "uf"];
+const calendarTables = ["clientes", "operadores", "campanhas", "campanhas_clientes", "parametros", "feriados", "horarios"];
 const publicTables = ["campanhasxoperadores", "ddd_operadores", "estados_operadores",
 	"excecoes_cidade", "excecoes_estado", "excecoes", "excecoes_segmentos"];
 
@@ -185,11 +186,11 @@ async function readPublicOperators(tx: TenantTransaction, ids: number[], schedul
 	return result;
 }
 
-async function readCustomers(tx: TenantTransaction, ids: number[], sectorColumn: string, lock: string) {
+async function readCustomers(tx: TenantTransaction, ids: number[], sectorColumn: string, lock: string, offsetSql: string) {
 	const rows = await tx.execute<Row[]>(
-		`SELECT CODIGO,ATIVO,OPERADOR,COD_CAMPANHA,RAZAO,ESTADO,
+		`SELECT CODIGO,ATIVO,OPERADOR,COD_CAMPANHA,RAZAO,ESTADO,${offsetSql} AS geoOffset,
 		 AREA1,AREA2,AREA3,FONE1,FONE2,FONE3,DESC_FONE1,DESC_FONE2,DESC_FONE3${sectorColumn}
-		 FROM clientes WHERE CODIGO IN (${marks(ids)}) ORDER BY CODIGO${lock}`, ids,
+		 FROM clientes cli WHERE CODIGO IN (${marks(ids)}) ORDER BY CODIGO${lock}`, ids,
 	);
 	return new Map(rows.map(row => [Number(row["CODIGO"]), row]));
 }
@@ -230,7 +231,8 @@ async function review(
 	const writing = action === "confirm";
 	const sharedLock = writing ? " LOCK IN SHARE MODE" : "";
 	const sectorColumn = nunes ? ",SETOR" : "";
-	const first = customerIds.length ? await readCustomers(tx, customerIds, sectorColumn, "") : new Map<number, Row>();
+	const offsetSql = await customerOffsetSql(tx);
+	const first = customerIds.length ? await readCustomers(tx, customerIds, sectorColumn, "", offsetSql) : new Map<number, Row>();
 	const targetOperators = [...new Set(targetIds.map(id => effective(scheduleIds.length ? initial.get(id) : first.get(id))).filter(isId))];
 	const operatorIds = [...new Set([input.actorId, ...targetOperators])].sort((a, b) => a - b);
 	const operatorRows = await tx.execute<Row[]>(
@@ -243,7 +245,7 @@ async function review(
 		const saved = await readReceipt(tx, input, input.operationId, " FOR UPDATE");
 		if (saved) return { saved: receipt(input.operationId, saved, requestHash!) } as const;
 	}
-	const customers = writing && customerIds.length ? await readCustomers(tx, customerIds, sectorColumn, " FOR UPDATE") : first;
+	const customers = writing && customerIds.length ? await readCustomers(tx, customerIds, sectorColumn, " FOR UPDATE", offsetSql) : first;
 	const schedules = writing && scheduleIds.length ? await readTemporarySchedules(tx, scheduleIds, " FOR UPDATE") : initial;
 	const campaignIds = [...new Set(scheduleIds.length ? [...schedules.values()].map(row => Number(row["CAMPANHA"])) :
 		[...customers.values()].map(row => Number(row["COD_CAMPANHA"])))].filter(isId);
@@ -301,11 +303,6 @@ async function review(
 		 WHERE o.CODIGO IN (${marks(operatorIds)})${sharedLock}`, operatorIds,
 	);
 	const shiftByOperator = new Map(shifts.map(row => [Number(row["operatorId"]), row]));
-	const zones = await tx.execute<Row[]>(
-		`SELECT UF,FUSOHORARIO FROM uf ORDER BY UF LIMIT 301${sharedLock}`,
-	);
-	if (zones.length > 300) return fail("UNAVAILABLE");
-	const offsetByState = new Map(zones.map(row => [label(row["UF"], "").toUpperCase(), row["FUSOHORARIO"]]));
 	const canUsePublic = (destination.kind === "public" || (scheduleIds.length > 0 && destination.kind === "current")) && await publicAvailable(tx, restricted);
 	const publicOperators = canUsePublic ? await readPublicOperators(tx, targetIds, scheduledAt, sharedLock, Boolean(scheduleIds.length)) : new Map<number, Row[]>();
 	const calendar = await readScheduleBatchCalendar(tx, scheduledAt, targetOperators, writing);
@@ -324,8 +321,7 @@ async function review(
 		const publicDestination = operatorId === 0;
 		const operator = operators.get(operatorId);
 		const operatorAllowed = operator?.["ATIVO"] === "SIM" && (!scheduleIds.length || ["ATIVO","AMBOS","ADMIN"].includes(String(operator["NIVEL"]))) && (!restricted || Number(operator["SETOR"]) === input.sectorId);
-		const zone = offsetByState.get(label(customer?.["ESTADO"], "").toUpperCase());
-		const offset = visible && /^-?\d{1,2}$/.test(String(zone)) && Math.abs(Number(zone)) <= 23 ? Number(zone) : null;
+		const offset = visible ? Number(customer["geoOffset"] ?? 0) : null;
 		const localTime = civilTime(scheduledAt) + (offset ?? 0) * 60 * minute;
 		const localAt = offset === null || !civilText(localTime).match(/^\d{4}-/) ? null : civilText(localTime);
 		const phones = visible ? crmSchedulePhones(customer) : [];
@@ -362,7 +358,7 @@ async function review(
 				} : null } : {}), campaign: campaign ? label(campaign["NOME"], `Campanha #${campaignId}`) : null,
 				destination: publicDestination ? "Agenda pública" :
 					operatorAllowed ? label(operator["NOME"], `Operador #${operatorId}`) : null,
-				localAt, reason },
+				localAt, reason, ...(visible && customer["geoOffset"] === null ? { fallbackCount: 1 } : {}) },
 			campaignId, operatorId, customer, schedule,
 		};
 	});

@@ -36,7 +36,7 @@ for (const port of isolatedMysqlPorts("SCHEDULE_WINDOW_MYSQL_PORTS", [14355, 143
 			await admin.query(`CREATE DATABASE \`${database}\`; USE \`${database}\`;
 				CREATE TABLE operadores (CODIGO INT PRIMARY KEY, ATIVO CHAR(3), NIVEL VARCHAR(8), HORARIO INT) ENGINE=InnoDB;
 				INSERT INTO operadores VALUES (1,'SIM','ADMIN',1),(2,'SIM','ATIVO',1),(3,'SIM','ATIVO',2);
-				CREATE TABLE clientes (CODIGO INT PRIMARY KEY, ATIVO CHAR(3), ESTADO VARCHAR(2), AREA1 INT, AREA2 INT, AREA3 INT,
+				CREATE TABLE clientes (CODIGO INT PRIMARY KEY, ATIVO CHAR(3), ESTADO VARCHAR(2), CIDADE VARCHAR(60), COD_MUNICIPIO_IBGE INT, AREA1 INT, AREA2 INT, AREA3 INT,
 					FONE1 VARCHAR(12), FONE2 VARCHAR(12), FONE3 VARCHAR(12), DESC_FONE1 VARCHAR(30),
 					DESC_FONE2 VARCHAR(30), DESC_FONE3 VARCHAR(30)) ENGINE=InnoDB;
 				INSERT INTO clientes(CODIGO,ATIVO,ESTADO) VALUES (10,'SIM','AM'),(11,'SIM','AM'),(12,'SIM',NULL);
@@ -48,8 +48,6 @@ for (const port of isolatedMysqlPorts("SCHEDULE_WINDOW_MYSQL_PORTS", [14355, 143
 					DESC_FONE1 VARCHAR(30), DESC_FONE2 VARCHAR(30), DESC_FONE3 VARCHAR(30), DATA_HORA_LIG DATETIME,
 					DATA_HORA_FIM DATETIME, DT_RESULTADO DATE, INDEX schedule_customer (CLIENTE),
 					INDEX schedule_time (OPERADOR,DT_AGENDAMENTO)) ENGINE=InnoDB;
-				CREATE TABLE uf (UF VARCHAR(2) PRIMARY KEY, FUSOHORARIO INT) ENGINE=InnoDB;
-				INSERT INTO uf VALUES ('AM',-1);
 				CREATE TABLE horarios (CODIGO INT PRIMARY KEY,HORARIO_1 CHAR(3), ENTRADA_1 TIME, SAIDA_1 TIME,
 					HORARIO_2 CHAR(3),ENTRADA_2 TIME, SAIDA_2 TIME) ENGINE=InnoDB;
 				INSERT INTO horarios VALUES (1,'SIM','09:00:00','12:00:00','SIM','13:00:00','18:00:00');
@@ -68,7 +66,24 @@ for (const port of isolatedMysqlPorts("SCHEDULE_WINDOW_MYSQL_PORTS", [14355, 143
 				tx => previewScheduleWindow(tx, { ...input, ...changes }));
 			const create = changes => db.transaction(tenant, scheduleCreateOperation, withWindowTables(tenant, scheduleCreateTables, true),
 				tx => createSchedule(tx, { ...input, ...changes }));
-			assert.equal((await preview({ customerId: 12 })).reason, "MISSING_TIME_ZONE");
+			const withoutLocation = await preview({ customerId: 12 });
+			assert.equal(withoutLocation.allowed, true);
+			assert.equal(withoutLocation.offsetHours, 0);
+			assert.equal(withoutLocation.fallbackCount, 1);
+			await admin.query(`CREATE TABLE crm_municipalities (id INT PRIMARY KEY, uf CHAR(2), name VARCHAR(120)) ENGINE=InnoDB;
+				INSERT INTO crm_municipalities VALUES (1301407,'AM','Eirunepé'),(2605459,'PE','Fernando de Noronha'),
+					(1,'RS','Bom Jesus'),(2,'PI','Bom Jesus')`);
+			for (const [uf, city, code, offset, count] of [
+				['AM',' eirunepe ',null,-2,0], ['am','Manaus',null,-1,0], ['PE','Fernando de Noronha',null,1,0],
+				['PE','Recife',null,0,0], ['AC',null,null,-2,0], ['SP',null,null,0,0],
+				[null,null,1301407,-2,0], [null,'Fernando de Noronha',null,1,0], ['AM',null,1301407,-2,0],
+				['ZZ','Eirunepe',null,-2,0], [null,'Bom Jesus',null,0,1], ['ZZ',null,null,0,1], [null,null,null,0,1],
+			]) {
+				await admin.query("UPDATE clientes SET ESTADO=?,CIDADE=?,COD_MUNICIPIO_IBGE=? WHERE CODIGO=12", [uf,city,code]);
+				const result = await preview({ customerId: 12 });
+				assert.equal(result.offsetHours, offset, String(city ?? code ?? uf));
+				assert.equal(result.fallbackCount ?? 0, count);
+			}
 			assert.equal((await preview({ operatorId: 3 })).reason, "MISSING_SHIFT");
 			assert.equal((await preview({ scheduledAt: dates.holiday + "T10:00:00" })).reason, "HOLIDAY");
 			assert.equal((await preview({ scheduledAt: dates.tomorrow + "T09:30:00" })).nextAt, input.scheduledAt);
@@ -124,7 +139,6 @@ async function checkCampaign(admin, db, tenant, day) {
 		CREATE TABLE excecoes_cidade (CODIGO INT PRIMARY KEY) ENGINE=InnoDB;
 		CREATE TABLE excecoes_estado (CODIGO INT PRIMARY KEY) ENGINE=InnoDB;
 		CREATE TABLE excecoes_segmentos (CODIGO INT PRIMARY KEY) ENGINE=InnoDB;
-		INSERT INTO uf VALUES ('AC',-2),('RS',0);
 		INSERT INTO clientes(CODIGO,ATIVO,ESTADO) VALUES (13,'NAO','AM'),(14,'SIM','AC'),(15,'SIM','RS');`);
 	const secret = randomUUID(), app = express();
 	app.use(express.json(), createTenantTransactionsRouter(() => db, () => secret));
@@ -163,8 +177,10 @@ async function checkCampaign(admin, db, tenant, day) {
 		assert.deepEqual(await generate("10:00:00"), blocked);
 		assert.equal((await preview("11:00:00")).body.data.allowed, true);
 		await admin.query("UPDATE clientes SET ESTADO=NULL WHERE CODIGO=14");
-		assert.deepEqual(await generate("11:00:00"), blocked);
-		assert.equal((await preview("11:00:00")).body.data.reason, "MISSING_TIME_ZONE");
+		const fallback = (await preview("11:00:00")).body.data;
+		assert.equal(fallback.allowed, true);
+		assert.equal(fallback.fallbackCount, 1);
+		assert.deepEqual(fallback.offsets, [-1, 0]);
 		await admin.query("UPDATE clientes SET ESTADO='AC' WHERE CODIGO=14");
 		await admin.query("INSERT INTO campanhas_clientes (CLIENTE,CAMPANHA,DT_AGENDAMENTO,CONCLUIDO,OPERADOR) VALUES(12,4,?,'NAO',2)", [day + " 11:00:00"]);
 		const full = (await preview("11:00:00")).body.data;

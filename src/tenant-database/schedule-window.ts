@@ -1,4 +1,5 @@
 import { recordTemporaryScheduleChange } from "./schedule-temporary";
+import { geoFields, geoOffsetSql } from "../geo/customer-time-zone";
 import { requireHolidaySchedulingAllowed } from "./schedule-holiday";
 import { TenantDatabaseError } from "./error";
 import { queueStorage, reservationStorageAvailable } from "../telephony-runtime/queue-reservation-store";
@@ -13,7 +14,7 @@ export const batchWindowOperation = "crm.schedule.batchWindow";
 const batchLimit = 2000;
 export const whatsappScheduleOperation = "crm.schedule.whatsapp";
 export const windowTables = [
-	"clientes", "operadores", "campanhas_clientes", "horarios", "parametros", "uf", "feriados",
+	"clientes", "operadores", "campanhas_clientes", "horarios", "parametros", "feriados",
 ] as const;
 
 export function scheduleWindowEnabled(instance: string) {
@@ -72,8 +73,9 @@ function validCustomers(ids: unknown): ids is number[] {
 	return Array.isArray(ids) && ids.length >= 1 && ids.length <= batchLimit
 		&& ids.every(validId) && new Set(ids).size === ids.length;
 }
-function zoneOffset(zone: unknown): number | null {
-	return /^-?\d{1,2}$/.test(String(zone)) && Math.abs(Number(zone)) <= 23 ? Number(zone) : null;
+export async function customerOffsetSql(tx: TenantTransaction) {
+	const [schema] = await tx.execute<Row[]>(`SELECT ${geoFields}`);
+	return geoOffsetSql("cli", schema ?? {});
 }
 
 export function parseBatchWindowCommand(value: unknown): Batch & { actorId: number } {
@@ -145,12 +147,14 @@ export async function previewScheduleWindow(tx: TenantTransaction, input: Previe
 async function readWindow(tx: TenantTransaction, input: Appointment, writing: boolean): Promise<WindowResult> {
 	const lock = writing ? " LOCK IN SHARE MODE" : "";
 	const [customer] = await tx.execute<Row[]>(
-		`SELECT uf.FUSOHORARIO FROM clientes cli LEFT JOIN uf ON uf.UF=cli.ESTADO AND TRIM(cli.ESTADO)<>''
+		`SELECT ${await customerOffsetSql(tx)} AS geoOffset FROM clientes cli
 		 WHERE cli.CODIGO=? AND cli.ATIVO='SIM'${lock}`,
 		[input.customerId],
 	);
 	if (!customer) return fail("FORBIDDEN");
-	return readCalendar(tx, input, writing, zoneOffset(customer["FUSOHORARIO"]));
+	const offset = customer["geoOffset"];
+	const result = await readCalendar(tx, input, writing, Number(offset ?? 0));
+	return offset === null ? { ...result, fallbackCount: 1 } : result;
 }
 
 async function readCalendar(
@@ -238,19 +242,17 @@ async function readBatchWindow(tx: TenantTransaction, input: Batch, scheduleIds:
 	const writing = scheduleIds.length > 0;
 	// Campaigns may target inactive customers. Eligibility comes from the campaign predicate.
 	const customers = await tx.execute<Row[]>(
-		`SELECT uf.FUSOHORARIO FROM clientes cli LEFT JOIN uf ON uf.UF=cli.ESTADO AND TRIM(cli.ESTADO)<>''
+		`SELECT ${await customerOffsetSql(tx)} AS geoOffset FROM clientes cli
 		 WHERE cli.CODIGO IN (${input.customerIds.map(() => "?").join(",")})${writing ? " LOCK IN SHARE MODE" : ""}`,
 		input.customerIds,
 	);
 	if (customers.length !== input.customerIds.length) return fail(writing ? "BLOCKED" : "CHANGED");
-	const zones = new Set(customers.map(customer => zoneOffset(customer["FUSOHORARIO"])));
-	const offsets = [...zones].filter((zone): zone is number => zone !== null).sort((a, b) => a - b);
-	if (zones.has(null) || !offsets.length)
-		return { enabled: true, allowed: false, reason: "MISSING_TIME_ZONE", nextAt: null, offsets };
+	const fallbackCount = customers.filter(row => row["geoOffset"] === null).length;
+	const offsets = [...new Set(customers.map(row => Number(row["geoOffset"] ?? 0)))].sort((a, b) => a - b);
 	const { allowed, reason, nextAt } = await readCalendar(tx, input, writing, offsets[0]!, {
 		offsets, count: input.customerIds.length, scheduleIds,
 	});
-	return { enabled: true, allowed, reason, nextAt, offsets };
+	return { enabled: true, allowed, reason, nextAt, offsets, ...(fallbackCount ? { fallbackCount } : {}) };
 }
 
 export async function previewBatchWindow(tx: TenantTransaction, input: Batch & { actorId: number }) {
