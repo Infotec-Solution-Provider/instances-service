@@ -4,7 +4,7 @@ import { fail, integer } from "./contract";
 import { compileDelphiQueueOrder } from "./delphi-queue-order";
 import { executeQueueStatement, type DelphiQueueFile, type QueueSqlParam, type QueueSqlStatement } from "./queue-sql-trace";
 import { lockQueueSchedule } from "./queue-reservation-store";
-import { temporaryScheduleTable, temporaryQueueEligible } from "../tenant-database/schedule-temporary";
+import { temporaryScheduleTable, temporaryQueueEligible, temporaryScheduleBlocked } from "../tenant-database/schedule-temporary";
 import { scheduleBatchPublicTable } from "../tenant-database/schedule-batch";
 
 type DelphiQueueStage = "q7" | "q-1" | "q0" | "q1" | "q2";
@@ -65,7 +65,7 @@ interface QueueConfig {
 }
 
 interface AcquiredCandidate {
-  branch: DelphiQueueBranch;
+  branch: DelphiQueueBranch | "agenda";
   row: DelphiQueueCandidate;
   blockedStates: readonly string[];
   originalConcluded: "NAO" | "SIM";
@@ -268,7 +268,8 @@ function excludedSchedules(options: QueueOptions) {
 }
 
 async function blockedStates(
-  tx: TenantTransaction, statements: QueueSqlStatement[], config: QueueConfig, row: DelphiQueueCandidate,
+  tx: TenantTransaction, statements: QueueSqlStatement[],
+  config: Pick<QueueConfig, "hasStatePriority" | "referenceAt">, row: DelphiQueueCandidate,
 ) {
   if (!config.hasStatePriority) return [];
   const activeStates = (await executeQueueStatement<Array<{ ESTADO: unknown }>>(
@@ -278,6 +279,60 @@ async function blockedStates(
       ORDER BY ESTADO LIMIT 50`, [row.CAMPANHA, config.referenceAt, config.referenceAt],
   )).map(state => string(state.ESTADO).trim().toUpperCase());
   return activeStates.includes(string(row.ESTADO).trim().toUpperCase()) ? activeStates : [];
+}
+
+export async function acquirePersonalSchedule(
+  tx: TenantTransaction, actorId: number, scheduleId: number, statements: QueueSqlStatement[],
+): Promise<AcquiredCandidate> {
+  const locked = await lockQueueSchedule(tx, scheduleId);
+  if (!locked || Number(locked["OPERADOR"]) !== actorId || locked["CONCLUIDO"] !== "NAO" ||
+      Number(locked["OPERADOR_LIGACAO"] ?? 0) !== 0)
+    return fail("SCHEDULE_UNAVAILABLE");
+  const startedAt = string(locked["DATA_HORA_LIG"]);
+  if ((startedAt >= "1000-01-01" && string(locked["DATA_HORA_FIM"]) < startedAt) ||
+      await temporaryScheduleBlocked(tx, scheduleId))
+    return fail("SCHEDULE_UNAVAILABLE");
+
+  const [config] = await executeQueueStatement<{ referenceAt: string; timeZoneByState: number; hasStatePriority: number }[]>(
+    tx, statements, "details",
+    `SELECT DATE_FORMAT(${crmClock}, '%Y-%m-%d %H:%i:%s') AS referenceAt,
+      COALESCE((SELECT FUSO_HORARIO FROM parametros ORDER BY CODIGO LIMIT 1) = 'S', 0) AS timeZoneByState,
+      EXISTS (SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE()
+        AND TABLE_NAME='prioridade_campanha') AS hasStatePriority`, [],
+  );
+  if (!config) return fail("QUEUE_UNAVAILABLE");
+  const withStateHours = Number(config.timeZoneByState) === 1;
+  const campaignAllowsDial = `(c.PAUSADA = 'NAO' OR cc.AGENDA IN (${priorities}))`;
+  const [row] = await executeQueueStatement<DelphiQueueCandidate[]>(
+    tx, statements, "candidate",
+    `${rowProjection} WHERE cc.CODIGO=? AND cc.OPERADOR=? AND c_.ATIVO='SIM'
+      AND ${campaignAllowsDial} AND ${noExclusions}
+      ${withStateHours ? `AND ${stateHours}` : ""} LIMIT 1`,
+    [scheduleId, actorId, ...(withStateHours ? [actorId, config.referenceAt] : [])],
+  );
+  if (!row) return fail("SCHEDULE_UNAVAILABLE");
+  if (!delphiCandidatePhones({ ...row, FONE1: locked["FONE1"], FONE2: locked["FONE2"], FONE3: locked["FONE3"] }).length)
+    return fail("SCHEDULE_WITHOUT_PHONE");
+  const restricted = await blockedStates(tx, statements, {
+    referenceAt: config.referenceAt, hasStatePriority: Number(config.hasStatePriority) === 1,
+  }, row);
+  const originalOperatorCall = locked["OPERADOR_LIGACAO"] == null ? null : 0;
+  if (restricted.length)
+    return { branch: "agenda", row, originalConcluded: "NAO", originalOperatorCall, blockedStates: restricted };
+
+  const { affectedRows } = await executeQueueStatement<{ affectedRows: number }>(
+    tx, statements, "details",
+    `UPDATE campanhas_clientes cc INNER JOIN campanhas c ON c.CODIGO=cc.CAMPANHA
+      SET cc.CONCLUIDO='SIM',cc.OPERADOR_LIGACAO=?
+      WHERE cc.CODIGO=? AND cc.OPERADOR=? AND cc.CONCLUIDO='NAO' AND ${campaignAllowsDial}`,
+    [actorId, scheduleId, actorId],
+  );
+  if (affectedRows !== 1) return fail("SCHEDULE_UNAVAILABLE");
+  const selected = await loadDelphiQueueSchedule(tx, actorId, scheduleId);
+  statements.push(...selected.statements);
+  if (!selected.row || selected.row.CONCLUIDO !== "SIM") return fail("RESERVATION_CHANGED");
+  return { branch: "agenda", row: selected.row, originalConcluded: "NAO",
+    originalOperatorCall, blockedStates: [] };
 }
 
 function branchForRow(stage: DelphiQueueStage, row: DelphiQueueCandidate): DelphiQueueBranch {
