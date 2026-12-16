@@ -1,0 +1,67 @@
+name: Homolog CI
+
+on:
+  pull_request:
+    branches: [develop]
+  push:
+    branches: [develop]
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22.14.0'
+          package-manager-cache: false
+      - run: npm ci
+      - name: Generate Prisma client
+        env:
+          INSTANCES_DATABASE_URL: mysql://ci:ci@127.0.0.1:3306/ci
+        run: npm exec -- prisma generate
+      - name: Build and test
+        run: npm test
+
+      - name: Package tested release
+        if: github.event_name == 'push'
+        shell: bash
+        run: |
+          npm prune --omit=dev --ignore-scripts
+          test -f dist/main.js
+          node -e 'require("@prisma/client")'
+          artifact="$RUNNER_TEMP/homolog-release"
+          mkdir -p "$artifact"
+          tar --hard-dereference --exclude-vcs --exclude='.env' --exclude='.env.*' \
+            --exclude='.npmrc' -czf "$artifact/release.tar.gz" package.json dist node_modules
+          read -r sha256 _ < <(sha256sum "$artifact/release.tar.gz")
+          node --input-type=module - "$sha256" <<'NODE'
+          import { writeFileSync } from 'node:fs';
+
+          const manifest = {
+            schema: 1,
+            environment: 'homolog',
+            repository: process.env.GITHUB_REPOSITORY,
+            repository_id: Number(process.env.GITHUB_REPOSITORY_ID),
+            sha: process.env.GITHUB_SHA,
+            run_id: Number(process.env.GITHUB_RUN_ID),
+            run_attempt: Number(process.env.GITHUB_RUN_ATTEMPT),
+            sha256: process.argv[2],
+          };
+          writeFileSync(process.env.RUNNER_TEMP + '/homolog-release/manifest.json', JSON.stringify(manifest) + '\n');
+          NODE
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'push'
+        with:
+          name: homolog-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/homolog-release/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
