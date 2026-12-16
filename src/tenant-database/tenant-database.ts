@@ -15,6 +15,7 @@ import { runTenantTransaction, TenantTransaction } from "./transaction";
 import { scheduleBatchOperation } from "./schedule-batch";
 import { noActionConfirmOperation, noActionOperation } from "./no-action-inactivation";
 import { scheduleCreateOperation } from "./schedule-create";
+import { batchWindowOperation, scheduleWindowOperation, whatsappScheduleOperation } from "./schedule-window";
 import { operationalLogOperation, operationalLogTables } from "./operational-log-retention";
 import { erpPurchasesOperation } from "./erp-purchases-import";
 import { administrationActionsOperation } from "./administration-actions";
@@ -71,9 +72,9 @@ export class TenantDatabase {
 			tenant.length > 191 ||
 			!/^[a-z][a-z0-9_.-]{0,63}$/i.test(operation) ||
 			!tables.length ||
-			// Finish V2 holds metadata locks for up to two additional CRM tables
-			// when it reads current phones and verifies an explicit holiday date.
-			tables.length > (operation === "telephony.schedule.finish.v2" ? 34 : 32) ||
+			// Finish V2 can also lock current phones, holidays, shifts and the UF catalog.
+			tables.length > (operation === "telephony.schedule.finish.v2"
+				? 34 + Number(tables.includes("uf")) + Number(tables.includes("horarios")) : 32) ||
 			tables.some((table) => !/^[a-z][a-z0-9_]{0,63}$/i.test(table) &&
 				!(operation === operationalLogOperation && operationalLogTables.includes(table)))
 		) {
@@ -176,6 +177,9 @@ export class TenantDatabase {
 					operation === "telephony.schedule.finish" ||
 					((operation === "telephony.schedule.edit" || operation === "crm.campaign.generate") && tables.includes("feriados")) ||
 					operation === scheduleCreateOperation ||
+					operation === batchWindowOperation ||
+					operation === scheduleWindowOperation ||
+					operation === whatsappScheduleOperation ||
 					operation === "telephony.schedule.finish.v2" ||
 					operation === "telephony.runtime",
 				operation === "crm.attendance.manual" ||
@@ -187,6 +191,11 @@ export class TenantDatabase {
 					operation === scheduleBatchOperation ||
 					operation === "crm.campaign.repair" ||
 					operation === "crm.customer.write" ||
+					operation === batchWindowOperation ||
+					operation === scheduleWindowOperation ||
+					operation === whatsappScheduleOperation ||
+					((operation === scheduleCreateOperation || operation === "telephony.schedule.edit" ||
+						operation === "crm.campaign.generate") && tables.includes("horarios")) ||
 					operation === "telephony.schedule.finish" ||
 					operation === "telephony.schedule.finish.v2" ||
 					operation === "telephony.runtime" ||

@@ -11,6 +11,7 @@ const {
 const { runTenantTransaction } = require("../dist/tenant-database/transaction");
 const { tenantDatabaseConfig } = require("../dist/tenant-database/config");
 const { afterTelephonyFinish } = require("../dist/telephony-runtime/runtime");
+const { createReservedLegacySuccessor } = require("../dist/telephony-runtime/reserved-queue-finish");
 const { parseFinishV2 } = require("../dist/telephony-finish-v2/contract");
 const ports = require("./isolated-mysql-ports.cjs")("FINISH_V2_MYSQL_PORTS", []);
 const ddl = [
@@ -714,6 +715,42 @@ for (const port of ports)
 					assert.equal(h.n, 0);
 				},
 			);
+			await t.test("the customer clock blocks explicit V1 and V2 successors and preserves V2 replay", async t => {
+				await reset();
+				for (const [name, value] of Object.entries({
+					ADMIN_ENVIRONMENT: "homolog", SCHEDULE_WINDOW_ENABLED_INSTANCES: "suprimaxxi", G02_ENABLED_INSTANCES: "",
+				})) {
+					const previous = process.env[name];
+					process.env[name] = value;
+					t.after(() => { if (previous == null) delete process.env[name]; else process.env[name] = previous; });
+				}
+				tx.tenant = "suprimaxxi";
+				await conn.query("ALTER TABLE clientes ADD ESTADO CHAR(2) DEFAULT 'AM'");
+				await conn.query("ALTER TABLE operadores ADD HORARIO INT DEFAULT 1");
+				await conn.query("ALTER TABLE parametros ADD AGENDA_FERIADO CHAR(3) DEFAULT 'NAO', ADD AGENDA_SABADO CHAR(3) DEFAULT 'SIM', ADD AGENDA_DOMINGO CHAR(3) DEFAULT 'SIM'");
+				await conn.query("CREATE TABLE uf (UF CHAR(2) PRIMARY KEY, FUSOHORARIO INT) ENGINE=InnoDB");
+				await conn.query("CREATE TABLE feriados (CODIGO INT PRIMARY KEY, DATA DATE) ENGINE=InnoDB");
+				await conn.query("CREATE TABLE horarios (CODIGO INT PRIMARY KEY, HORARIO_1 CHAR(3), ENTRADA_1 TIME, SAIDA_1 TIME) ENGINE=InnoDB");
+				await conn.query("INSERT INTO uf VALUES ('AM',-1)");
+				await conn.query("INSERT INTO horarios VALUES (1,'SIM','09:00:00','18:00:00')");
+				await conn.query("UPDATE resultados SET COD_ACAO=2 WHERE CODIGO=9");
+				const blocked = { code: "TENANT_SCHEDULE_WINDOW_BLOCKED" };
+				const [[original]] = await conn.query("SELECT * FROM campanhas_clientes WHERE CODIGO=41");
+				await assert.rejects(createReservedLegacySuccessor(tx, {
+					id: randomUUID(), actorId: 7, nextAt: "2026-11-14 09:30:00",
+				}, original, 9, "2026-11-13 10:00:00"), blocked);
+				await assert.rejects(run(input({ scheduleDate: "2026-11-14T09:30" })), blocked);
+				assert.deepEqual((await conn.query("SELECT CODIGO, CONCLUIDO FROM campanhas_clientes"))[0],
+					[{ CODIGO: 41, CONCLUIDO: "NAO" }]);
+				for (const table of ["historico_cli", "telephony_finish_operations", "fidelizacoes"]) {
+					assert.equal((await conn.query("SELECT COUNT(*) AS n FROM " + table))[0][0].n, 0);
+				}
+				const command = input({ scheduleDate: "2026-11-14T10:30" });
+				const receipt = await run(command);
+				assert.ok(receipt.successorScheduleId);
+				await conn.query("UPDATE horarios SET HORARIO_1='NAO'");
+				assert.deepEqual(await run(command), receipt);
+			});
 		} finally {
 			await conn.query(`DROP DATABASE \`${database}\``);
 			await conn.end();
