@@ -37,3 +37,9 @@ A confirmação do UPDATE devolve o código da agenda e distingue o operador ant
 `currentReservation` retoma o atendimento do operador e `preview` consulta a seleção sem criar reserva. A próxima ligação automática usa o identificador do recibo do atendimento concluído e exclui o agendamento encerrado. A reserva requer `telephony_queue_reservations` e `telephony_queue_operations` em InnoDB. Somente em Infotec homolog, com destino fixado no CRM compartilhado, as tabelas têm prefixo `homolog_p03_`.
 
 A finalização encerra o histórico aberto e libera a reserva no mesmo commit. Quando há retorno, cria uma agenda sucessora baseada no horário civil e no cadastro de telefones vigente no CRM. A reserva reconhece alterações externas à sessão e recupera casos obsoletos na próxima consulta com uma nova operação. Para reclassificar tentativas perdidas do cliente como `-10`, o Web exige fim registrado e preserva outras reservas em andamento.
+
+## Cópia local de desenvolvimento
+
+Somente no lançador isolado de testes, defina `CRM_LOCAL_QUEUE_TENANTS` com a mesma lista em Instances e Customers, por exemplo `empresa_a,empresa_b`. Use nomes em minúsculas separados por vírgula, sem espaços. Deixe a variável ausente em homologação e produção.
+
+O Instances requer `NODE_ENV=development`, `ADMIN_ENVIRONMENT=homolog`, `CRM_LOCAL_SERVICE=instances-service`, `LISTEN_PORT=8000` e um catálogo MySQL em `127.0.0.1:3307/homolog_local_instances`. Confira no catálogo o destino de cada empresa e use uma conta limitada às cópias. A fila exige `127.0.0.1:3306/local_<empresa>` e conserva o prefixo das tabelas de origem. A transação rejeita uma divergência de destino antes de abrir o pool. O modo local não habilita discagem.
