@@ -4,6 +4,7 @@ import { fail, integer } from "./contract";
 import { compileDelphiQueueOrder } from "./delphi-queue-order";
 import { executeQueueStatement, type DelphiQueueFile, type QueueSqlParam, type QueueSqlStatement } from "./queue-sql-trace";
 import { lockQueueSchedule } from "./queue-reservation-store";
+import { scheduleBatchPublicTable } from "../tenant-database/schedule-batch";
 
 type DelphiQueueStage = "q7" | "q-1" | "q0" | "q1" | "q2";
 export type DelphiQueueBranch = DelphiQueueStage | "redial";
@@ -58,6 +59,7 @@ interface QueueConfig {
   timeZoneByState: boolean;
   hasStatePriority: boolean;
   hasPublicAgendaPause: boolean;
+  hasBatchPublic: boolean;
 }
 
 interface AcquiredCandidate {
@@ -72,6 +74,13 @@ interface AcquiredCandidate {
 const nullOperatorOffset = 2147483648;
 
 const phases: readonly DelphiQueueStage[] = ["q7", "q-1", "q0", "q1", "q2"];
+type QueuePass = { stage: DelphiQueueStage; batchPublicFallback?: true };
+function queuePasses(config: QueueConfig): QueuePass[] {
+  const passes: QueuePass[] = phases.map(stage => ({ stage }));
+  // Delphi q2 takes the second public candidate. A batch can leave a single normal item ready.
+  if (config.hasBatchPublic) passes.push({ stage: "q2", batchPublicFallback: true });
+  return passes;
+}
 const rereadFiles: Partial<Record<DelphiQueueBranch, DelphiQueueFile>> = {
   "q-1": "q1_3.txt",
   q0: "q1_4.txt",
@@ -132,7 +141,9 @@ const configurationSql = `SELECT DATE_FORMAT(${crmClock}, '%Y-%m-%d %H:%i:%s') A
   EXISTS (SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE()
     AND TABLE_NAME = 'campanhas' AND COLUMN_NAME = 'PAUSAR_AG_PUBLICA') AS hasPublicAgendaPause,
   EXISTS (SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()
-    AND TABLE_NAME = 'prioridade_campanha') AS hasStatePriority
+    AND TABLE_NAME = 'prioridade_campanha') AS hasStatePriority,
+  EXISTS (SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()
+    AND TABLE_NAME = '${scheduleBatchPublicTable}' AND ENGINE='InnoDB') AS hasBatchPublic
 FROM operadores actor
 LEFT JOIN (SELECT ORDERBY, SEQUENCIADEORDENACAO, ORDENACAO_APENAS_CIDADE, FUSO_HORARIO
   FROM parametros ORDER BY CODIGO LIMIT 1) settings ON 1=1
@@ -146,14 +157,14 @@ function campaignConditions(config: QueueConfig, phase: DelphiQueueStage, alias:
   const conditions: string[] = [];
   if (phase === "q1" || phase === "q2") conditions.push(`${alias}.PAUSADA = 'NAO'`);
   if (config.hasPublicAgendaPause && (phase === "q0" || phase === "q2")) {
-    conditions.push(`COALESCE(${alias}.PAUSAR_AG_PUBLICA, 'NAO') <> 'SIM'`);
+    conditions.push(`COALESCE(${alias}.PAUSAR_AG_PUBLICA, 'NAO') NOT IN ('SIM', 'S')`);
   }
   return conditions;
 }
 
 function candidateQuery(
   actorId: number, config: QueueConfig, phase: DelphiQueueStage, exclusions: readonly number[],
-  projection = rowProjection,
+  projection = rowProjection, batchPublicFallback = false,
 ): Sql {
   const conditions = ["c_.ATIVO = 'SIM'"];
   const params: QueueSqlParam[] = [];
@@ -177,6 +188,10 @@ function candidateQuery(
       where("DATE(c.DATA_INI) <= DATE(?)", config.referenceAt);
       where(member, actorId);
       where(operatorGeography, actorId, actorId, actorId, actorId);
+      if (batchPublicFallback) {
+        where(`EXISTS (SELECT 1 FROM ${scheduleBatchPublicTable} bi
+          WHERE bi.schedule_id=cc.CODIGO AND bi.customer_id=cc.CLIENTE)`);
+      }
     } else if (config.representative) {
       // q1's preliminary SELECT can only add the same membership predicate
       // already required by its top representative. The winner stays the same.
@@ -199,7 +214,7 @@ function candidateQuery(
     sql: `${projection}
 WHERE ${conditions.join("\n  AND ")}
 ORDER BY ${order}
-${phase === "q2" ? "LIMIT 1 OFFSET 1" : "LIMIT 1"}`,
+${phase === "q2" && !batchPublicFallback ? "LIMIT 1 OFFSET 1" : "LIMIT 1"}`,
     params,
   };
 }
@@ -233,6 +248,7 @@ async function readQueueConfig(
     timeZoneByState: string(row["FUSO_HORARIO"]) === "S",
     hasStatePriority: Number(row["hasStatePriority"]) === 1,
     hasPublicAgendaPause: Number(row["hasPublicAgendaPause"]) === 1,
+    hasBatchPublic: Number(row["hasBatchPublic"]) === 1,
   };
 }
 
@@ -266,8 +282,8 @@ export async function selectDelphiQueueCandidate(
   const config = await readQueueConfig(tx, actorId, statements);
   if (!config) return { candidate: null, statements };
   const exclusions = excludedSchedules(options);
-  for (const stage of phases) {
-    const { sql, params } = candidateQuery(actorId, config, stage, exclusions);
+  for (const { stage, batchPublicFallback } of queuePasses(config)) {
+    const { sql, params } = candidateQuery(actorId, config, stage, exclusions, rowProjection, batchPublicFallback);
     const [row] = await executeQueueStatement<DelphiQueueCandidate[]>(tx, statements, "candidate", sql, params, delphiSelectionFile(stage));
     if (!row) continue;
     const branch = branchForRow(stage, row);
@@ -302,9 +318,9 @@ export async function acquireDelphiQueueCandidate(
     if (attempt === 2) return fail("QUEUE_BUSY");
     exclusions.push(id);
   }
-  for (const stage of phases) {
+  for (const { stage, batchPublicFallback } of queuePasses(config)) {
     if (stage === "q7") continue;
-    const { sql: candidate, params: selectionParams } = candidateQuery(actorId, config, stage, exclusions, claimProjection);
+    const { sql: candidate, params: selectionParams } = candidateQuery(actorId, config, stage, exclusions, claimProjection, batchPublicFallback);
     const currentCampaignConditions = campaignConditions(config, stage, "current_campaign");
     const currentCampaignJoin = currentCampaignConditions.length
       ? `\nSTRAIGHT_JOIN campanhas AS current_campaign ON current_campaign.CODIGO = chosen.CAMPANHA

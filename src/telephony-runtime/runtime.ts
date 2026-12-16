@@ -45,9 +45,9 @@ const iso = (value: any): string | null =>
 					String(value).replace(" ", "T") +
 						(/Z$|[+-]\d\d:\d\d$/.test(String(value)) ? "" : "Z"),
 				).toISOString();
-export async function actor(tx: TenantTransaction, id: number) {
+export async function actor(tx: TenantTransaction, id: number, lock = false) {
 	const rows = await tx.execute<Row[]>(
-		"SELECT CODIGO,NIVEL,ATIVO FROM operadores WHERE CODIGO=?",
+		"SELECT CODIGO,NIVEL,ATIVO FROM operadores WHERE CODIGO=?" + (lock ? " FOR UPDATE" : ""),
 		[id],
 	);
 	if (!rows.length || rows[0]!["ATIVO"] !== "SIM") return fail("FORBIDDEN");
@@ -307,7 +307,7 @@ export async function executeRuntime(
 	tx: TenantTransaction,
 	command: RuntimeCommand,
 ): Promise<any> {
-	const user = await actor(tx, command.actorId),
+	const user = await actor(tx, command.actorId, command.action === "prepare"),
 		{ action, input, actorId } = command;
 	const policy = (
 		await tx.execute<Row[]>(

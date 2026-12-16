@@ -263,14 +263,22 @@ async function release(tx: TenantTransaction, actorId: number, input: Record<str
 	if (receipt) return receipt;
 	const claim = await lockQueueReservation(tx, actorId, undefined, reservationId);
 	if (!claim) return fail("RESERVATION_CHANGED");
-	if (state?.["active_call_id"] || claim.call_id || claim.legacy_state) return fail("CALL_ACTIVE");
+	if (state?.["active_call_id"]) return fail("CALL_ACTIVE");
+	await releaseUnstartedQueueReservation(tx, claim);
+	const receiptBody = { released: true };
+	await writeOperation(tx, operationId, actorId, hash, receiptBody);
+	return receiptBody;
+}
+
+export async function releaseUnstartedQueueReservation(tx: TenantTransaction, claim: QueueReservation) {
+	if (claim.call_id || claim.legacy_state) return fail("CALL_ACTIVE");
 	const schedule = await lockReservedSchedule(tx, claim);
 	if (claim.branch !== "q7") {
 		const result = await tx.execute<{ affectedRows: number }>(
 			`UPDATE campanhas_clientes SET CONCLUIDO=?,OPERADOR_LIGACAO=?
 			 WHERE CODIGO=? AND CONCLUIDO='SIM' AND OPERADOR_LIGACAO=? AND OPERADOR <=> ? AND RESULTADO <=> ?`,
 			[claim.original_concluded, claim.original_operator_call, schedule["CODIGO"],
-				actorId, claim.original_owner, claim.original_result],
+				claim.operator_id, claim.original_owner, claim.original_result],
 		);
 		if (result.affectedRows !== 1) return fail("RESERVATION_CHANGED");
 	}
@@ -282,9 +290,6 @@ async function release(tx: TenantTransaction, actorId: number, input: Record<str
 		if (removed.affectedRows !== 1) return fail("RESERVATION_CHANGED");
 	}
 	await deleteQueueReservation(tx, claim);
-	const receiptBody = { released: true };
-	await writeOperation(tx, operationId, actorId, hash, receiptBody);
-	return receiptBody;
 }
 
 export async function runQueueAction(

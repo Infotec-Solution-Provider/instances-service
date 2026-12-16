@@ -1,3 +1,4 @@
+import { deactivationOperation } from "./user-deactivation-contract";
 import { TenantAdmission } from "./admission";
 import { TenantDatabaseConfig, tenantDatabaseConfig } from "./config";
 import {
@@ -11,6 +12,7 @@ import { TenantDatabaseError } from "./error";
 import { createTenantMysqlPool } from "./mysql-pool";
 import { physicalServer, TenantPoolRegistry } from "./pool-registry";
 import { runTenantTransaction, TenantTransaction } from "./transaction";
+import { scheduleBatchOperation } from "./schedule-batch";
 import { noActionConfirmOperation, noActionOperation } from "./no-action-inactivation";
 import { scheduleCreateOperation } from "./schedule-create";
 import { operationalLogOperation, operationalLogTables } from "./operational-log-retention";
@@ -156,7 +158,8 @@ export class TenantDatabase {
 				tables,
 				this.config,
 				callback,
-				operation.startsWith("crm.catalog-ordering.") ||
+				operation === scheduleBatchOperation ||
+					operation.startsWith("crm.catalog-ordering.") ||
 					operation === operationalLogOperation ||
 					operation === "crm.attendance.manual" ||
 					operation === "crm.campaign.repair" ||
@@ -165,6 +168,7 @@ export class TenantDatabase {
 					operation === "crm.satisfaction.question.write" ||
 					operation === "crm.administration.transfer" ||
 					operation === administrationActionsOperation ||
+					operation === deactivationOperation ||
 					operation === noActionOperation ||
 					operation === noActionConfirmOperation ||
 					operation === "crm.customer.write" ||
@@ -177,8 +181,10 @@ export class TenantDatabase {
 				operation === "crm.attendance.manual" ||
 					operation === "crm.administration.transfer" ||
 					operation === administrationActionsOperation ||
+					operation === deactivationOperation ||
 					operation === noActionConfirmOperation ||
 					operation === "crm.schedule.correct-result" ||
+					operation === scheduleBatchOperation ||
 					operation === "crm.campaign.repair" ||
 					operation === "crm.customer.write" ||
 					operation === "telephony.schedule.finish" ||
