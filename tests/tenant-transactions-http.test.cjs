@@ -45,6 +45,12 @@ async function fixture(t, options = {}) {
 				tenant: instance,
 				async execute(sql, params) {
 					queries.push({ sql, params });
+					if (options.batchActor && sql === "SELECT ATIVO,NIVEL FROM operadores WHERE CODIGO=?")
+						return [{ ATIVO: "SIM", NIVEL: "ADMIN" }];
+					if (options.batchActor && sql.includes("FROM crm_schedule_batch_receipts"))
+						return [];
+					if (options.batchActor && sql.includes("information_schema.TABLES"))
+						return [];
 					if (sql.startsWith("SELECT AGENDA_FERIADO FROM parametros")) return [{ AGENDA_FERIADO: options.agendaFeriado }];
 					if (sql.startsWith("SELECT CODIGO FROM feriados")) return params[0] === options.holiday ? [{ CODIGO: 1 }] : [];
 					if (sql.includes("TABLE_NAME='telephony_calls'")) return options.recordingCallId ? [{ ENGINE: "InnoDB" }] : [];
@@ -269,6 +275,41 @@ async function fixture(t, options = {}) {
 	};
 	return { transactions, queries, send, sign };
 }
+
+test("schedule batch gates confirmation, pins the reviewed tenant and keeps receipts readable after deactivation", async (t) => {
+	const env = {
+		ADMIN_ENVIRONMENT: "homolog",
+		SCHEDULE_WINDOW_ENABLED_INSTANCES: "suprimaxxi",
+		SCHEDULE_BATCH_ENABLED_INSTANCES: "suprimaxxi",
+	};
+	for (const [name, value] of Object.entries(env)) {
+		const previous = process.env[name];
+		process.env[name] = value;
+		t.after(() => {
+			if (previous === undefined) delete process.env[name];
+			else process.env[name] = previous;
+		});
+	}
+	const f = await fixture(t, {
+		batchActor: true,
+		expectedDestination: { host: "127.0.0.1", port: 3306, database: "homolog-crm-suprimaxxi" },
+	});
+	const path = "/api/instances/suprimaxxi/transactions";
+	const options = { operation: "crm.schedule.batchCreate", action: "options", actorId: 13, sectorId: null };
+	assert.deepEqual(await f.send(options, { path }), {
+		status: 200, body: { data: { enabled: true, publicAvailable: false } },
+	});
+	assert.equal((await f.send({ ...options, action: "preview", sectorId: null, customerIds: [1, 1] }, { path })).status, 400);
+	process.env.SCHEDULE_BATCH_ENABLED_INSTANCES = "";
+	assert.deepEqual(await f.send(options, { path }), {
+		status: 200, body: { data: { enabled: false, publicAvailable: false } },
+	});
+	const operationId = randomUUID();
+	assert.deepEqual(await f.send({ ...options, action: "receipt", operationId }, { path }), {
+		status: 200, body: { data: { status: "not_confirmed", operationId } },
+	});
+	assert.equal(f.transactions.length, 2);
+});
 
 test("signed command binds tenant, payload and operation; executes sequentially and returns only acknowledgement", async (t) => {
 	const f = await fixture(t);

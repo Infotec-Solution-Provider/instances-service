@@ -77,7 +77,17 @@ export async function createSchedule(tx: TenantTransaction, input: ScheduleCreat
 	if (!campaign.length) return fail("CAMPAIGN");
 	await requireHolidaySchedulingAllowed(tx, input.scheduledAt);
 
-	const phones = [1, 2, 3].map(slot => phone(customer[`FONE${slot}`], customer[`AREA${slot}`]));
+	return insertManualSchedule(tx, input, customer);
+}
+
+export function crmSchedulePhones(customer: Row) {
+	return [1, 2, 3].map(slot => phone(customer[`FONE${slot}`], customer[`AREA${slot}`]));
+}
+
+export async function insertManualSchedule(
+	tx: TenantTransaction, input: Omit<ScheduleCreate, "actorId">, customer: Row,
+) {
+	const phones = crmSchedulePhones(customer);
 	const descriptions = phones.map((number, index) => number ? customer[`DESC_FONE${index + 1}`] ?? null : null);
 	const created = await tx.execute<{ affectedRows: number; insertId: number }>(
 		`INSERT INTO campanhas_clientes
