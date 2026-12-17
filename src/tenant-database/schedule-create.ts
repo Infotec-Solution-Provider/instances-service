@@ -86,18 +86,43 @@ export function crmSchedulePhones(customer: Row) {
 	return [1, 2, 3].map(slot => phone(customer[`FONE${slot}`], customer[`AREA${slot}`]));
 }
 
-export async function insertManualSchedule(
-	tx: TenantTransaction, input: Omit<ScheduleCreate, "actorId">, customer: Row,
-) {
+const manualScheduleInsert = `INSERT INTO campanhas_clientes
+	 (CLIENTE,CAMPANHA,OPERADOR,DT_AGENDAMENTO,CONCLUIDO,AGENDA,ORDEM,OPERADOR_LIGACAO,MANUAL,
+	  FONE1,FONE2,FONE3,DESC_FONE1,DESC_FONE2,DESC_FONE3,DATA_HORA_LIG,DATA_HORA_FIM,DT_RESULTADO) VALUES `;
+const manualScheduleRow = "(?,?,?,?,'NAO',0,0,0,'S',?,?,?,?,?,?,NULL,NULL,NULL)";
+type ManualSchedule = Omit<ScheduleCreate, "actorId">;
+
+function manualScheduleValues(input: ManualSchedule, customer: Row) {
 	const phones = crmSchedulePhones(customer);
 	const descriptions = phones.map((number, index) => number ? customer[`DESC_FONE${index + 1}`] ?? null : null);
+	return [input.customerId, input.campaignId, input.operatorId, input.scheduledAt.replace("T", " "), ...phones, ...descriptions];
+}
+
+export async function insertManualSchedule(
+	tx: TenantTransaction, input: ManualSchedule, customer: Row,
+) {
 	const created = await tx.execute<{ affectedRows: number; insertId: number }>(
-		`INSERT INTO campanhas_clientes
-		 (CLIENTE,CAMPANHA,OPERADOR,DT_AGENDAMENTO,CONCLUIDO,AGENDA,ORDEM,OPERADOR_LIGACAO,MANUAL,
-		 FONE1,FONE2,FONE3,DESC_FONE1,DESC_FONE2,DESC_FONE3,DATA_HORA_LIG,DATA_HORA_FIM,DT_RESULTADO)
-		 VALUES (?,?,?,?,'NAO',0,0,0,'S',?,?,?,?,?,?,NULL,NULL,NULL)`,
-		[input.customerId, input.campaignId, input.operatorId, input.scheduledAt.replace("T", " "), ...phones, ...descriptions],
+		manualScheduleInsert + manualScheduleRow, manualScheduleValues(input, customer),
 	);
 	if (created.affectedRows !== 1 || !isId(created.insertId)) return fail("WRITE");
 	return { scheduleId: created.insertId };
+}
+
+/** The batch writer has already locked these customers and verified they have no pending schedules. */
+export async function insertManualScheduleBatch(tx: TenantTransaction, entries: { input: ManualSchedule; customer: Row }[]) {
+	const created = await tx.execute<{ affectedRows: number }>(
+		manualScheduleInsert + entries.map(() => manualScheduleRow).join(","),
+		entries.flatMap(({ input, customer }) => manualScheduleValues(input, customer)),
+	);
+	if (created.affectedRows !== entries.length) return fail("WRITE");
+	const ids = entries.map(({ input }) => input.customerId);
+	// Read the actual keys so the receipt doesn't depend on the server's auto-increment step.
+	const rows = await tx.execute<{ customerId: number; scheduleId: number }[]>(
+		`SELECT CLIENTE AS customerId,CODIGO AS scheduleId FROM campanhas_clientes
+		 WHERE CLIENTE IN (${ids.map(() => "?").join(",")}) AND CONCLUIDO='NAO'
+		 ORDER BY CLIENTE LIMIT ${ids.length + 1} FOR UPDATE`, ids,
+	);
+	if (rows.length !== ids.length || rows.some((row, index) => row.customerId !== ids[index] || !isId(row.scheduleId)))
+		return fail("WRITE");
+	return rows;
 }

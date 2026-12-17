@@ -51,15 +51,18 @@ export async function readScheduleBatchCalendar(
 	const limit = enabled(settings["BLOQ_LIMITE_AGENDAMENTO_DIA"]) ? Number(settings["LIMITE_AGENDAMENTO_DIA"]) || 0 : 0;
 	const countByOperator = new Map<number, number>();
 	return {
-		evaluate(shift: Row | undefined, operatorId: number | null, offsetHours: number | null, scheduleId?: number): WindowReason | null {
+		evaluate(shift: Row | undefined, operatorId: number | null, offsetHours: number | null, scheduleId?: number,
+			keepsOperator = false): WindowReason | null {
 			const count = operatorId === null ? 0 : countByOperator.get(operatorId) ?? 0;
+			const current = operatorId === null ? [] : appointments.get(operatorId) ?? [];
+			const alreadyCounted = keepsOperator && current.some(item => item.id === scheduleId && item.at >= date && item.at < date + day);
 			const result = evaluateScheduleWindow({
 				now, requested, offsetHours, ...allowedDays, shifts: enabledShifts(shift),
-				appointments: operatorId === null ? [] : (appointments.get(operatorId) ?? []).filter(item => item.id !== scheduleId).map(item => item.at),
+				appointments: current.filter(item => item.id !== scheduleId).map(item => item.at),
 				dailyLimit: operatorId === null ? 0 : limit,
 				batch: { offsets: offsetHours === null ? [] : [offsetHours], count: count + 1 },
 			}, false);
-			if (result.allowed && operatorId !== null) countByOperator.set(operatorId, count + 1);
+			if (result.allowed && operatorId !== null && !alreadyCounted) countByOperator.set(operatorId, count + 1);
 			return result.reason;
 		},
 	};
