@@ -297,7 +297,7 @@ test("schedule batch gates confirmation, pins the reviewed tenant and keeps rece
 	const path = "/api/instances/suprimaxxi/transactions";
 	const options = { operation: "crm.schedule.batchCreate", action: "options", actorId: 13, sectorId: null };
 	assert.deepEqual(await f.send(options, { path }), {
-		status: 200, body: { data: { enabled: true, publicAvailable: false } },
+		status: 200, body: { data: { enabled: true, rescheduleAvailable: true, publicAvailable: false } },
 	});
 	assert.equal((await f.send({ ...options, action: "preview", sectorId: null, customerIds: [1, 1] }, { path })).status, 400);
 	process.env.SCHEDULE_BATCH_ENABLED_INSTANCES = "";

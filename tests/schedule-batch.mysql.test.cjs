@@ -55,7 +55,11 @@ const secret = "test-only-batch-signing-key-with-over-32-bytes";
 test("batch contract rejects repeated or oversized IDs, injected keys and invalid dates", () => {
   const base = { ...pilot, action: "preview", customerIds: [11, 10], scheduledAt: "2027-01-02T10:00:00", destination: { kind: "current" } };
   assert.deepEqual(parseScheduleBatchCommand(base).customerIds, [10, 11]);
-  for (const changes of [{ customerIds: [10, 10] }, { customerIds: Array.from({ length: 51 }, (_, position) => position + 1) },
+  const hundred = Array.from({ length: 100 }, (_, position) => position + 1);
+  assert.deepEqual(parseScheduleBatchCommand({ ...base, customerIds: hundred }).customerIds, hundred);
+  const { customerIds, destination, ...when } = base;
+  assert.deepEqual(parseScheduleBatchCommand({ ...when, scheduleIds: hundred }).scheduleIds, hundred);
+  for (const changes of [{ customerIds: [10, 10] }, { customerIds: [...hundred, 101] }, { scheduleIds: [1] },
     { scheduledAt: "2027-02-30T10:00:00" }, { destination: { kind: "operator", operatorId: 0 } }, { tenant: "other" }]) {
     assert.throws(() => parseScheduleBatchCommand({ ...base, ...changes }), { code: "TENANT_SCHEDULE_BATCH_INVALID" });
   }
@@ -140,8 +144,40 @@ for (const port of isolatedMysqlPorts("SCHEDULE_BATCH_MYSQL_PORTS", [14355, 1438
       assert.equal((await queueAt(nextDay + " 09:59:59", 2)).candidate, null);
       assert.equal(Number((await queueAt(nextDay + " 10:00:00", 2)).candidate.row.CODIGO), result.items[0].scheduleId);
 
+      const move = { scheduleIds: result.items.map(item => item.scheduleId), scheduledAt: nextDay + "T12:00:00" };
+      const [firstId, secondId] = move.scheduleIds;
+      await admin.query(`CREATE TABLE campanhas_clientes_validade (codigo_campanhaclientes INT PRIMARY KEY, FLG_PROCESSADO CHAR(1)) ENGINE=InnoDB;
+        INSERT INTO campanhas_clientes_validade VALUES (${secondId},'N')`);
+      assert.deepEqual((await send({ ...move, action: "preview" })).items.map(item => item.reason), [null, "SCHEDULE_VALIDITY"]);
+      await admin.query("DELETE FROM campanhas_clientes_validade");
+      assert.deepEqual((await send({ ...move, action: "preview", activeScheduleIds: [firstId] })).items.map(item => item.reason),
+        ["SCHEDULE_BUSY", null]);
+      const review = await send({ ...move, action: "preview" });
+      assert.deepEqual(review.items.map(item => [item.scheduleId, item.reason]), [[firstId, null], [secondId, null]]);
+      const update = { ...move, action: "confirm", version: review.version, operationId: review.operationId };
+      await admin.query("UPDATE campanhas_clientes SET DATA_HORA_LIG=? WHERE CODIGO=?", [nextDay + " 09:00:00", secondId]);
+      await assert.rejects(send(update), { code: "TENANT_SCHEDULE_BATCH_CHANGED" });
+      await admin.query("UPDATE campanhas_clientes SET DATA_HORA_LIG=NULL WHERE CODIGO=?", [secondId]);
+      await admin.query(`ALTER TABLE campanhas_clientes ADD UNIQUE fixture_campaign_slot (CAMPANHA,DT_AGENDAMENTO);
+        INSERT INTO campanhas_clientes (CLIENTE,CAMPANHA,CONCLUIDO,DT_AGENDAMENTO) VALUES (15,5,'SIM','${nextDay} 12:00:00')`);
+      await assert.rejects(send(update), { code: "TENANT_DUPLICATE_KEY" });
+      const [unchanged] = await admin.query(
+        "SELECT CAST(DT_AGENDAMENTO AS CHAR) AS due FROM campanhas_clientes WHERE CODIGO IN (?,?)", move.scheduleIds,
+      );
+      assert.deepEqual(unchanged.map(item => item.due), [nextDay + " 10:00:00", nextDay + " 10:00:00"]);
+      await admin.query("DELETE FROM campanhas_clientes WHERE CLIENTE=15; ALTER TABLE campanhas_clientes DROP INDEX fixture_campaign_slot");
+      const moved = await send(update);
+      assert.deepEqual(moved.items, result.items);
+      assert.deepEqual(await send({ ...update, activeScheduleIds: [firstId] }), moved);
+      assert.deepEqual(await send({ action: "receipt", operationId: update.operationId }), moved);
+      const [updated] = await admin.query(
+        "SELECT CLIENTE,CAMPANHA,OPERADOR,AGENDA,CAST(DT_AGENDAMENTO AS CHAR) AS due FROM campanhas_clientes WHERE CODIGO IN (?,?) ORDER BY CLIENTE",
+        move.scheduleIds,
+      );
+      assert.deepEqual(updated, saved.map(item => ({ ...item, due: nextDay + " 12:00:00" })));
+
       await admin.query("UPDATE parametros SET LIMITE_AGENDAMENTO_DIA=10");
-      assert.equal((await preview([14])).items[0].reason, "OCCUPIED");
+      assert.equal((await preview([14], { scheduledAt: move.scheduledAt })).items[0].reason, "OCCUPIED");
       assert.equal((await preview([14], { destination: { kind: "operator", operatorId: 3 } })).items[0].reason, "OPERATOR");
       const global = { ...pilot, actorId: 9, sectorId: 3 };
       const publicDestination = { destination: { kind: "public" } };
@@ -161,11 +197,19 @@ for (const port of isolatedMysqlPorts("SCHEDULE_BATCH_MYSQL_PORTS", [14355, 1438
       assert.equal(publicPreview.items[0].reason, null);
       const publicResult = await send(confirmPayload(publicPreview, publicDestination), global);
       assert.equal(Number((await queueAt(nextDay + " 10:00:00", 3)).candidate.row.CODIGO), publicResult.items[0].scheduleId);
-      await admin.query("UPDATE campanhas SET PAUSAR_AG_PUBLICA='SIM' WHERE CODIGO=4");
+      const publicMove = { scheduleIds: [publicResult.items[0].scheduleId], scheduledAt: nextDay + "T10:30:00" };
+      const publicReview = await send({ ...publicMove, action: "preview" }, global);
+      assert.equal(publicReview.items[0].reason, null);
+      const publicMoved = await send({
+        ...publicMove, action: "confirm", version: publicReview.version, operationId: publicReview.operationId,
+      }, global);
+      assert.deepEqual(publicMoved.items, publicResult.items);
       assert.equal((await queueAt(nextDay + " 10:00:00", 3)).candidate, null);
-      assert.equal(await queueAt(nextDay + " 10:00:00", 3, true), null);
+      await admin.query("UPDATE campanhas SET PAUSAR_AG_PUBLICA='SIM' WHERE CODIGO=4");
+      assert.equal((await queueAt(nextDay + " 10:30:00", 3)).candidate, null);
+      assert.equal(await queueAt(nextDay + " 10:30:00", 3, true), null);
       await admin.query("UPDATE campanhas SET PAUSAR_AG_PUBLICA='NAO' WHERE CODIGO=4");
-      const claimed = await queueAt(nextDay + " 10:00:00", 3, true);
+      const claimed = await queueAt(nextDay + " 10:30:00", 3, true);
       assert.equal(claimed.branch, "q2");
       assert.equal(Number(claimed.row.CODIGO), publicResult.items[0].scheduleId);
 
@@ -178,6 +222,19 @@ for (const port of isolatedMysqlPorts("SCHEDULE_BATCH_MYSQL_PORTS", [14355, 1438
       ]);
       assert.equal(attempts.filter(attempt => attempt.status === "fulfilled").length, 1);
       assert.equal((await admin.query("SELECT * FROM campanhas_clientes WHERE CLIENTE=15 AND CONCLUIDO='NAO'"))[0].length, 1);
+
+      const page = Array.from({ length: 100 }, (_, index) => index + 100);
+      await admin.query("UPDATE parametros SET BLOQ_LIMITE_AGENDAMENTO_DIA='N'");
+      await admin.query(`INSERT INTO clientes (CODIGO,ATIVO,OPERADOR,COD_CAMPANHA,RAZAO,ESTADO,SETOR,AREA1,FONE1)
+        VALUES ${page.map(id => `(${id},'SIM',2,4,'Cliente ${id}','SP',2,11,'912345678')`).join(",")}`);
+      const pageDate = { scheduledAt: nextDay + "T14:00:00" };
+      const pageSaved = await send(confirmPayload(await preview(page, pageDate), pageDate));
+      assert.deepEqual(pageSaved.items.map(item => item.customerId), page);
+      const pageMove = { scheduleIds: pageSaved.items.map(item => item.scheduleId), scheduledAt: nextDay + "T15:00:00" };
+      const pageReview = await send({ ...pageMove, action: "preview" });
+      assert.equal(pageReview.items.filter(item => !item.reason).length, 100);
+      const pageMoved = await send({ ...pageMove, action: "confirm", version: pageReview.version, operationId: pageReview.operationId });
+      assert.deepEqual(pageMoved.items, pageSaved.items);
     } finally {
       await db.close();
       await admin.query(`DROP DATABASE IF EXISTS \`${database}\``);

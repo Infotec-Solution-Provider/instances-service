@@ -759,7 +759,7 @@ export function createTenantTransactionsRouter(
 			if (req.body?.operation === scheduleBatchOperation) {
 				const instance = req.params["instance"]!;
 				const command = parseScheduleBatchCommand(req.body);
-				const temporary = command.action === "review" || "scheduleIds" in command;
+				const temporary = command.action === "review" || ("scheduleIds" in command && !("reschedule" in command));
 				const target = temporaryScheduleDestination(instance);
 				const databaseName = temporary ? target?.database : reviewedHomologCrmDatabase(instance);
 				const enabled = temporary ? Boolean(target) && (!("temporary" in command) || temporaryScheduleEnabled(instance)) :
