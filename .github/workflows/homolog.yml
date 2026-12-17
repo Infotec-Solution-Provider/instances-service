@@ -65,3 +65,29 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
+
+  notify-homolog:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
+    needs: build-test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      id-token: write
+    steps:
+      - name: Notificar publicador de homologação
+        id: notify
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          endpoint='https://homolog.infotecrs.inf.br/_cd/github'
+          token=$(curl --fail --silent --show-error --retry 3 --get \
+            --data-urlencode "audience=$endpoint" \
+            -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL" | jq -er '.value')
+          echo "::add-mask::$token"
+          curl --fail --silent --show-error --retry 3 --max-time 20 \
+            -X POST -H "Authorization: Bearer $token" "$endpoint"
+      - name: Registrar falha de entrega
+        if: steps.notify.outcome == 'failure'
+        run: echo "::warning::Webhook indisponível. A verificação periódica recuperará a publicação."
