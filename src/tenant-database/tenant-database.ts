@@ -165,6 +165,7 @@ export class TenantDatabase {
 				this.config,
 				callback,
 				operation === coverageOperation ||
+					operation === "crm.repurchase" ||
 					operation === coverageExpiryOperation ||
 					operation === scheduleBatchOperation ||
 					operation === "crm.schedule.temporaryExpire" ||
@@ -193,6 +194,10 @@ export class TenantDatabase {
 					operation === "telephony.schedule.finish.v2" ||
 					operation === "telephony.runtime",
 				tables.includes("crm_schedule_coverage_items") ||
+					operation === "crm.repurchase" ||
+					operation === scheduleCreateOperation ||
+					operation === "telephony.schedule.edit" ||
+					operation === "crm.campaign.generate" ||
 					operation === "crm.attendance.manual" ||
 					operation === "crm.administration.transfer" ||
 					operation === administrationActionsOperation ||
@@ -206,8 +211,6 @@ export class TenantDatabase {
 					operation === batchWindowOperation ||
 					operation === scheduleWindowOperation ||
 					operation === whatsappScheduleOperation ||
-					((operation === scheduleCreateOperation || operation === "telephony.schedule.edit" ||
-						operation === "crm.campaign.generate") && tables.includes("horarios")) ||
 					operation === "telephony.schedule.finish" ||
 					operation === "telephony.schedule.finish.v2" ||
 					operation === "telephony.runtime" ||

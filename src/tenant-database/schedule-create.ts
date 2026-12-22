@@ -1,4 +1,5 @@
 import { TenantDatabaseError } from "./error";
+import { guardRepurchase, parseRepurchase, type RepurchaseConfirmation } from "./repurchase";
 import type { TenantTransaction } from "./transaction";
 import { requireHolidaySchedulingAllowed } from "./schedule-holiday";
 import { requireScheduleWindow } from "./schedule-window";
@@ -7,6 +8,7 @@ export const scheduleCreateOperation = "crm.schedule.create";
 export const scheduleCreateTables = ["clientes", "operadores", "campanhas", "campanhas_clientes"];
 
 interface ScheduleCreate {
+	repurchase?: RepurchaseConfirmation;
 	actorId: number;
 	customerId: number;
 	operatorId: number;
@@ -24,7 +26,7 @@ function isId(value: unknown): value is number {
 
 export function parseScheduleCreate(value: unknown): ScheduleCreate {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return fail("INVALID");
-	const { operation, actorId, customerId, operatorId, campaignId, scheduledAt, ...extra } = value as Record<string, unknown>;
+	const { operation, actorId, customerId, operatorId, campaignId, scheduledAt, repurchase, ...extra } = value as Record<string, unknown>;
 	if (operation !== scheduleCreateOperation || Object.keys(extra).length ||
 		!isId(actorId) || !isId(customerId) || !isId(operatorId) || !isId(campaignId) ||
 		typeof scheduledAt !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/.test(scheduledAt) ||
@@ -32,7 +34,8 @@ export function parseScheduleCreate(value: unknown): ScheduleCreate {
 	const date = new Date(`${scheduledAt}Z`);
 	if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 19) !== scheduledAt)
 		return fail("INVALID");
-	return { actorId, customerId, operatorId, campaignId, scheduledAt };
+	const confirmation = parseRepurchase(repurchase);
+	return { actorId, customerId, operatorId, campaignId, scheduledAt, ...(confirmation ? { repurchase: confirmation } : {}) };
 }
 
 type Row = Record<string, unknown>;
@@ -78,6 +81,7 @@ export async function createSchedule(tx: TenantTransaction, input: ScheduleCreat
 	if (!campaign.length) return fail("CAMPAIGN");
 	await requireHolidaySchedulingAllowed(tx, input.scheduledAt);
 	await requireScheduleWindow(tx, input);
+	await guardRepurchase(tx, { ...input, source: "CREATE" });
 
 	return insertManualSchedule(tx, input, customer);
 }

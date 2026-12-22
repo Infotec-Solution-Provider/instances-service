@@ -4,7 +4,8 @@ import { completeCoverage, preserveCoveredPortfolio, reconcileCoverage } from ".
 import { createHash } from "node:crypto";
 import type { TenantTransaction } from "../tenant-database/transaction";
 import { requireHolidaySchedulingAllowed } from "../tenant-database/schedule-holiday";
-import { requirePersistedScheduleWindow } from "../tenant-database/schedule-window";
+import { requirePersistedScheduleWindow, requireScheduleWindow } from "../tenant-database/schedule-window";
+import { guardRepurchase, readPolicy } from "../tenant-database/repurchase";
 import { lockTelephonyOperator } from "../telephony-runtime/runtime";
 import { requireOperatorScheduleLimit } from "../tenant-database/operator-schedule-limit";
 import { delphiCandidatePhones, type DelphiQueueCandidate } from "../telephony-runtime/delphi-queue";
@@ -22,6 +23,9 @@ import {
 } from "./contract";
 
 type Row = Record<string, string | number | null>;
+type PendingReturn = Parameters<typeof guardRepurchase>[1] & {
+	payload: { AGENDA: number; FIDELIZA: string | null };
+};
 const REDIAL_AGENDA = -100;
 export const finishV2Tables = [
 	"telephony_finish_policy",
@@ -518,6 +522,8 @@ export async function finishTelephonyV2(
 		enabled(policy["first_contact_assignment"])
 	);
 	let successorScheduleId: number | null = null;
+	let repurchaseRequestId: number | undefined;
+	let pending: PendingReturn | undefined;
 	if (next) {
 		const owner =
 			action === 1
@@ -577,25 +583,32 @@ export async function finishTelephonyV2(
 		const order = action !== 1 ? 0 : claim
 			? await queueRedialOrder(tx, phaseRequired)
 			: !enabled(params["EXIGIR_FASE_CONTATO"]) ? current["ORDEM"] ?? 0 : 0;
-		successorScheduleId = ack(
-			await tx.execute(
-				"INSERT INTO campanhas_clientes (CLIENTE,CAMPANHA,DT_AGENDAMENTO,CONCLUIDO,FONE1,FONE2,FONE3,DESC_FONE1,DESC_FONE2,DESC_FONE3,ORDEM,OPERADOR,OPERADOR_LIGACAO,AGENDA,FIDELIZA,DATA_HORA_LIG,DATA_HORA_FIM,DT_RESULTADO) VALUES (?,?,?,'NAO',?,?,?,?,?,?,?, ?,0,?,?,NULL,NULL,NULL)",
-				[
-					customer["CODIGO"],
-					current["CAMPANHA"],
-					next,
-					...phones,
-					action === 1 || claim ? null : (current["DESC_FONE1"] ?? null),
-					action === 1 || claim ? null : (current["DESC_FONE2"] ?? null),
-					action === 1 || claim ? null : (current["DESC_FONE3"] ?? null),
-					order,
-					ownerId,
-					agenda,
-					fid,
-				],
-			),
-		);
-		if (!successorScheduleId) return conflict();
+		const customerId = Number(customer["CODIGO"]);
+		const descriptions = [1, 2, 3].map(index => action === 1 || claim ? null : current[`DESC_FONE${index}`] ?? null);
+		const candidate = {
+			source: "PHONE" as const, actorId, customerId, scheduleId, operationId: c.operationId,
+			operatorId: finalOwnerId, campaignId: Number(current["CAMPANHA"]), scheduledAt: next,
+			...(c.repurchase ? { repurchase: c.repurchase } : {}),
+			payload: {
+				automatic: !c.scheduleDate,
+				FONE1: phones[0], FONE2: phones[1], FONE3: phones[2],
+				DESC_FONE1: descriptions[0], DESC_FONE2: descriptions[1], DESC_FONE3: descriptions[2],
+				ORDEM: order, AGENDA: agenda, FIDELIZA: fid,
+			},
+		};
+		// Defer saving a request until portfolio and loyalty processing determine the final owner.
+		const decision = await guardRepurchase(tx, { ...candidate, preview: actor["NIVEL"] !== "ADMIN" });
+		if (decision.pending) {
+			pending = candidate;
+		} else {
+			successorScheduleId = ack(
+				await tx.execute(
+					"INSERT INTO campanhas_clientes (CLIENTE,CAMPANHA,DT_AGENDAMENTO,CONCLUIDO,FONE1,FONE2,FONE3,DESC_FONE1,DESC_FONE2,DESC_FONE3,ORDEM,OPERADOR,OPERADOR_LIGACAO,AGENDA,FIDELIZA,DATA_HORA_LIG,DATA_HORA_FIM,DT_RESULTADO) VALUES (?,?,?,'NAO',?,?,?,?,?,?,?, ?,0,?,?,NULL,NULL,NULL)",
+					[customerId, current["CAMPANHA"], next, ...phones, ...descriptions, order, ownerId, agenda, fid],
+				),
+			);
+			if (!successorScheduleId) return conflict();
+		}
 	}
 	let blockRequestId: number | undefined;
 	if (requestBlock) {
@@ -659,21 +672,37 @@ export async function finishTelephonyV2(
 			latest &&
 			Number(latest["QTDE_FIDELIZAR"]) === 0 &&
 			Number(latest["OPERADOR_CRIACAO"]) === actorId
-		)
+		) {
+			if (pending && action !== 1) {
+				pending.operatorId = 0;
+				pending.payload.FIDELIZA = null;
+			}
 			await tx.execute(
 				"UPDATE campanhas_clientes SET OPERADOR=0,FIDELIZA=NULL WHERE CLIENTE=? AND CONCLUIDO='NAO' AND (AGENDA IS NULL OR AGENDA<>?)" +
 					(claim && action === 1 && successorScheduleId ? " AND CODIGO<>?" : ""),
 				[customer["CODIGO"], REDIAL_AGENDA, ...(claim && action === 1 && successorScheduleId ? [successorScheduleId] : [])],
 			);
+		}
 	}
 	if (!preserve) {
-		await recompose(tx, customer, result, params, actorId, now, claim && action === 1 ? successorScheduleId : null);
+		const eligible = pending && pending.operatorId !== -2 && action !== 1 && action !== 8 &&
+			campaign["TIPO"] != null && campaign["TIPO"] !== "ATIVOS";
+		await recompose(tx, customer, result, params, actorId, now, claim && action === 1 ? successorScheduleId : null,
+			eligible ? pending : undefined);
 		// Recomposition and the company policy can move another active coverage.
 		await reconcileCoverage(tx, schedules.filter(row => row["CONCLUIDO"] === "NAO" &&
 			Number(row["CODIGO"]) !== scheduleId).map(row => Number(row["CODIGO"])));
 	}
 	// Ownership can change during loyalty processing. Validate the final owner, not the caller.
 	if (c.scheduleDate && successorScheduleId) await requirePersistedScheduleWindow(tx, successorScheduleId);
+	if (pending) {
+		if (c.scheduleDate) await requireScheduleWindow(tx, {
+			customerId: pending.customerId, operatorId: pending.operatorId, scheduledAt: pending.scheduledAt,
+		});
+		const saved = await guardRepurchase(tx, pending);
+		if (!saved.pending || !saved.requestId) return conflict();
+		repurchaseRequestId = saved.requestId;
+	}
 	if (c.survey) {
 		ack(
 			await tx.execute(
@@ -705,6 +734,7 @@ export async function finishTelephonyV2(
 		saleId,
 		finishedAt: now,
 		...(blockRequestId !== undefined ? { blockRequestId } : {}),
+		...(repurchaseRequestId ? { repurchaseRequestId } : {}),
 	};
 	await hooks.afterFinish?.(tx, {
 		actorId,
@@ -945,6 +975,7 @@ async function recompose(
 	actorId: number,
 	now: string,
 	protectedScheduleId: number | null = null,
+	pending?: PendingReturn,
 ) {
 	const cid = customer["CODIGO"];
 	const guard =
@@ -955,6 +986,7 @@ async function recompose(
 		[cid, ...(protectedScheduleId ? [protectedScheduleId] : [])],
 	);
 	if (enabled(params["CARTEIRA_FIXA_OPERADOR"])) {
+		if (pending) pending.operatorId = Number(customer["OPERADOR"]) || 0;
 		const ids = before
 			.filter(
 				(row) =>
@@ -999,20 +1031,22 @@ async function recompose(
 		)
 	)[0];
 	if (
-		Number(fid["OPERADOR_LIGACAO"]) !== Number(anyPending?.["OPERADOR"]) &&
+		Number(fid["OPERADOR_LIGACAO"]) !== Number(anyPending ? anyPending["OPERADOR"] : pending?.operatorId) &&
 		Number(fid["UNIDADE"]) !== Number(customer["COD_UNIDADE"])
 	)
 		return;
-	const changes = before.filter(
-		(row) =>
-			(row["FIDELIZA"] !== "S" || Number(row["OPERADOR"]) === 0) &&
-			(fid["ATIVO"] === "SIM" ||
-				Number(fid["OPERADOR_LIGACAO"]) === Number(row["OPERADOR"])),
-	);
+	const owner = fid["ATIVO"] === "SIM" ? Number(fid["OPERADOR_LIGACAO"]) : 0;
+	const shouldReassign = (operator: number, loyalty: unknown) =>
+		(loyalty !== "S" || operator === 0) &&
+		(fid["ATIVO"] === "SIM" || Number(fid["OPERADOR_LIGACAO"]) === operator);
+	if (pending && shouldReassign(pending.operatorId, pending.payload.FIDELIZA)) {
+		pending.operatorId = owner;
+		if (fid["ATIVO"] === "SIM") pending.payload.FIDELIZA = "S";
+	}
+	const changes = before.filter(row => shouldReassign(Number(row["OPERADOR"]), row["FIDELIZA"]));
 	if (!changes.length) return;
 	const ids = changes.map((row) => Number(row["CODIGO"])),
-		placeholders = ids.map(() => "?").join(","),
-		owner = fid["ATIVO"] === "SIM" ? Number(fid["OPERADOR_LIGACAO"]) : 0;
+		placeholders = ids.map(() => "?").join(",");
 	await tx.execute(
 		`INSERT INTO campanhas_clientes_log (CODIGO,DATA_HORA,OPERADOR,CAMPO,OLD_VALOR,NEW_VALOR,MODULO) SELECT CODIGO,?,?,'FIDELIZA',COALESCE(FIDELIZA,''),'S','WEB_FINISH_V2' FROM campanhas_clientes WHERE CODIGO IN (${placeholders})`,
 		[now, actorId, ...ids],
@@ -1070,7 +1104,8 @@ export async function validateSchedule(
 	if (
 		!enabled(result["EVENDA"]) &&
 		enabled(params["BLOQUEAR_AGENDAMENTO_FORA_PERIODO_RECOMPRA"]) &&
-		sqlDate(customer["DATA_ULT_COMPRA"])
+		sqlDate(customer["DATA_ULT_COMPRA"]) &&
+		!(await readPolicy(tx))
 	) {
 		const days = Math.floor(
 			(new Date(next.replace(" ", "T") + "Z").getTime() -

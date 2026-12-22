@@ -299,8 +299,8 @@ export async function requireGeneratedBatchWindow(
 	if (!window.allowed) return fail("BLOCKED");
 }
 
-export async function writeWhatsappSchedule(tx: TenantTransaction, input: WhatsappSchedule) {
-	if (!scheduleWindowEnabled(tx.tenant)) return fail("DISABLED");
+export async function writeWhatsappSchedule(tx: TenantTransaction, input: WhatsappSchedule, crmReturn?: { automatic: boolean }) {
+	if (!crmReturn && !scheduleWindowEnabled(tx.tenant)) return fail("DISABLED");
 	const triggers = await tx.execute<unknown[]>(
 		"SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE() AND EVENT_OBJECT_TABLE='campanhas_clientes' LIMIT 1",
 	);
@@ -314,8 +314,10 @@ export async function writeWhatsappSchedule(tx: TenantTransaction, input: Whatsa
 		(latest["OPERADOR"] === null ? null : Number(latest["OPERADOR"])) !== input.expectedOperatorId ||
 		latest["scheduledAt"] !== (input.expectedScheduledAt?.replace("T", " ") ?? null) ||
 		latest["CONCLUIDO"] !== (input.expectedCompleted ? "SIM" : "NAO")) return fail("CHANGED");
-	await requireHolidaySchedulingAllowed(tx, input.scheduledAt);
-	await requireScheduleWindow(tx, input);
+	if (!crmReturn?.automatic) {
+		await requireHolidaySchedulingAllowed(tx, input.scheduledAt);
+		await requireScheduleWindow(tx, input);
+	}
 	const date = input.scheduledAt.replace("T", " ");
 	if (!input.expectedCompleted) {
 		const result = await tx.execute<{ affectedRows: number }>(

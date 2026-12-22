@@ -1,4 +1,5 @@
 import type { TenantTransaction } from "../tenant-database/transaction";
+import { guardRepurchase, type RepurchaseConfirmation } from "../tenant-database/repurchase";
 import { requireHolidaySchedulingAllowed } from "../tenant-database/schedule-holiday";
 import { requireScheduleWindow } from "../tenant-database/schedule-window";
 import { FinishV2Error, successorDate } from "../telephony-finish-v2/contract";
@@ -60,6 +61,7 @@ export async function reservedFinishClock(tx: TenantTransaction, claim: QueueRes
 
 export async function createReservedLegacySuccessor(
 	tx: TenantTransaction, input: ReservedLegacyFinish, original: Row, resultId: number, crmNow: string,
+	operationId: string, repurchase?: RepurchaseConfirmation,
 ) {
 	const [result] = await tx.execute<Row[]>(
 		"SELECT * FROM resultados WHERE CODIGO=? FOR UPDATE", [resultId],
@@ -116,6 +118,22 @@ export async function createReservedLegacySuccessor(
 		await queueSuccessorPhones(tx, Number(original["CLIENTE"]), queueAttemptPhone(original));
 	const order = redial
 		? await queueRedialOrder(tx, enabled(params["EXIGIR_FASE_CONTATO"]) && enabled(params["EXIBIR_FASE_CONTATO"])) : 0;
+	const agenda = delegate ? -240 : priority ? -200 : redial ? -100 : 0;
+	const loyalty = owner.loyal ? "S" : null;
+	const decision = await guardRepurchase(tx, {
+		source: "PHONE", actorId: input.actorId, operatorId: owner.id, scheduleId: Number(original["CODIGO"]),
+		customerId: Number(original["CLIENTE"]), campaignId: Number(original["CAMPANHA"]), scheduledAt: next,
+		operationId, ...(repurchase ? { repurchase } : {}),
+		payload: {
+			automatic: !input.nextAt,
+			FONE1: phones[0], FONE2: phones[1], FONE3: phones[2], ORDEM: order, AGENDA: agenda, FIDELIZA: loyalty,
+			DESC_FONE1: null, DESC_FONE2: null, DESC_FONE3: null,
+		},
+	});
+	if (decision.pending) {
+		if (!decision.requestId) return fail("RESERVATION_CHANGED");
+		return { repurchaseRequestId: decision.requestId };
+	}
 	const successor = await tx.execute<{ affectedRows: number; insertId: number }>(
 		`INSERT INTO campanhas_clientes
 		 (CLIENTE,CAMPANHA,DT_AGENDAMENTO,CONCLUIDO,FONE1,FONE2,FONE3,DESC_FONE1,DESC_FONE2,DESC_FONE3,
@@ -123,8 +141,7 @@ export async function createReservedLegacySuccessor(
 		 VALUES (?,?,?,'NAO',?,?,?,?,?,?,?,?,0,?,?,NULL,NULL,NULL)`,
 		[original["CLIENTE"], original["CAMPANHA"], next,
 			...phones, null, null, null, order,
-			owner.id, delegate ? -240 : priority ? -200 : redial ? -100 : 0,
-			owner.loyal ? "S" : null],
+			owner.id, agenda, loyalty],
 	);
 	if (successor.affectedRows !== 1 || successor.insertId < 1) return fail("RESERVATION_CHANGED");
 	return successor.insertId;

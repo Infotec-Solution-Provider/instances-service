@@ -193,6 +193,7 @@ function repository(options = {}) {
 			log.push({ sql, args });
 			if (sql.includes("information_schema.TRIGGERS")) return [];
 			if (sql.includes("TABLE_NAME='telephony_finish_policy'")) return [];
+			if (sql.includes("information_schema.TABLES") && sql.includes("crm_repurchase_settings")) return [];
 			if (sql.startsWith("SELECT NIVEL FROM operadores")) return [{ NIVEL: options.role ?? "ATIVO" }];
 			if (sql.startsWith("SELECT OPERADOR,OPERADOR_LIGACAO")) return options.completed
 				? [{ OPERADOR: 0, OPERADOR_LIGACAO: 5, CONCLUIDO: "SIM" }] : options.own ? [{ OPERADOR: 5, CONCLUIDO: "NAO" }] : [];
