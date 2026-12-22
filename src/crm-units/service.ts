@@ -1,6 +1,7 @@
 import type { TenantDatabase } from "../tenant-database/tenant-database";
 import type { TenantTransaction } from "../tenant-database/transaction";
 import { TenantDatabaseError } from "../tenant-database/error";
+import { inactivityWarning } from "./inactivity-warning";
 
 type Row = Record<string, string | number | null>;
 export const campaignTypes = ["ATIVOS", "INAT_R", "INAT_A", "PROSPE"] as const;
@@ -142,6 +143,9 @@ export class CrmUnitsService {
 			"expected",
 			"operationMode",
 			"organizationalUnitId",
+			"actorId",
+			"days",
+			"expectedDays",
 		]);
 		if (body["action"] !== "units") return fail();
 		const command = body["command"];
@@ -149,6 +153,8 @@ export class CrmUnitsService {
 			list: ["action", "command"],
 			detail: ["action", "command", "id"],
 			"campaign-context": ["action", "command", "id"],
+			"inactivity-warning": ["action", "command", "id", "actorId"],
+			"set-inactivity-warning": ["action", "command", "id", "actorId", "days", "expectedDays"],
 			create: ["action", "command", "fields", "campaigns"],
 			patch: ["action", "command", "id", "changes", "expected"],
 			"campaign-create": [
@@ -169,6 +175,18 @@ export class CrmUnitsService {
 		if (typeof command !== "string" || !Object.hasOwn(permitted, command))
 			return fail();
 		object(body, permitted[command]!);
+		if (command === "inactivity-warning" || command === "set-inactivity-warning")
+			return inactivityWarning(
+				this.database,
+				tenant,
+				number(body["actorId"]),
+				number(body["id"]),
+				command === "inactivity-warning" ? undefined : {
+					days: number(body["days"]),
+					expectedDays: body["expectedDays"] === null
+						? null : number(body["expectedDays"], -2147483648),
+				},
+			);
 		const writing = !["list", "detail", "campaign-context"].includes(
 			command,
 		);

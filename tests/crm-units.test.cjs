@@ -3,6 +3,20 @@ const assert = require("node:assert/strict");
 const { CrmUnitsService } = require("../dist/crm-units/service");
 const { CatalogOrderingService } = require("../dist/catalog-ordering/service");
 
+test("inactivity warning commands reject invalid fields before connecting", async () => {
+	const service = new CatalogOrderingService({
+		transaction: () => assert.fail("invalid request must not access CRM"),
+	});
+	const read = { action: "units", id: 4, actorId: 7, command: "inactivity-warning" };
+	const write = { ...read, command: "set-inactivity-warning", days: 15, expectedDays: null };
+	for (const input of [
+		{ ...read, actorId: 0 }, { ...read, id: -2 }, { ...read, days: 5 },
+		{ ...write, expectedDays: undefined }, { ...write, expectedDays: "10" },
+		{ ...write, changes: { INATIVOS_RECENTES: 30 } }, { ...write, instance: "other" },
+		...[null, 0, 1.5, 2147483648, "10"].map(days => ({ ...write, days })),
+	]) await assert.rejects(service.execute("alpha", input), { code: "TENANT_ORDERING_INVALID" });
+});
+
 const unit = {
 	CODIGO: 1,
 	DESCRICAO: "Matriz",
