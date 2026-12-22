@@ -1,3 +1,5 @@
+import { parseRepurchase, type RepurchaseConfirmation } from "../tenant-database/repurchase";
+
 export class FinishV2Error extends Error {
 	constructor(
 		public readonly status: number,
@@ -24,6 +26,7 @@ export interface FinishCommand {
 	observation: string;
 	callId?: string;
 	scheduleDate?: string;
+	repurchase?: RepurchaseConfirmation;
 	redialPhone?: string;
 	delegateOperatorId?: number;
 	phaseContactId?: number;
@@ -55,6 +58,7 @@ export interface FinishV2Receipt {
 	saleId: number | null;
 	finishedAt: string;
 	blockRequestId?: number;
+	repurchaseRequestId?: number;
 }
 export function positive(value: unknown): number {
 	if (
@@ -99,6 +103,7 @@ type InputRecord = Record<
 	| "questions"
 	| "rating"
 	| "redialPhone"
+	| "repurchase"
 	| "reservationId"
 	| "resultId"
 	| "sale"
@@ -167,6 +172,7 @@ export function parseFinishCommand(value: unknown): FinishCommand {
 		"observation",
 		"callId",
 		"scheduleDate",
+		"repurchase",
 		"redialPhone",
 		"delegateOperatorId",
 		"phaseContactId",
@@ -186,6 +192,8 @@ export function parseFinishCommand(value: unknown): FinishCommand {
 	if (b["callId"] !== undefined) result.callId = uuid(b["callId"]);
 	if (b["scheduleDate"] !== undefined)
 		result.scheduleDate = civil(b["scheduleDate"]);
+	const repurchase = parseRepurchase(b.repurchase);
+	if (repurchase) result.repurchase = repurchase;
 	if (b["redialPhone"] !== undefined) {
 		if (
 			typeof b["redialPhone"] !== "string" ||

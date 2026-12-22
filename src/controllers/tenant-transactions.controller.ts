@@ -1,3 +1,6 @@
+import { parseRepurchase, type RepurchaseConfirmation, guardGeneratedRepurchase } from "../tenant-database/repurchase";
+import { repurchaseOperation, repurchaseTables, runRepurchase } from "../tenant-database/repurchase-requests";
+import { prepareLegacyRepurchase } from "../telephony-finish-v2/legacy-repurchase";
 import { deactivationTables, runDeactivation } from "../tenant-database/user-deactivation";
 import { deactivationOperation, parseDeactivation } from "../tenant-database/user-deactivation-contract";
 import { operatorFiltersOperation, operatorFiltersTables, parseOperatorFiltersCommand, runOperatorFilters } from "../tenant-database/operator-filters";
@@ -144,6 +147,8 @@ interface Statement {
 }
 interface Batch {
 	operation: string;
+	generationActorId?: number;
+	repurchase?: RepurchaseConfirmation;
 	campaignId?: number;
 	scheduleId?: number;
 	blockApprovalRequired?: boolean;
@@ -377,6 +382,7 @@ function parseBatch(value: unknown): Batch {
 		return questionBatch(batch);
 	const generation = batch["operation"] === "crm.campaign.generate";
 	const finish = batch["operation"] === "telephony.schedule.finish";
+	const repurchase = parseRepurchase(batch["repurchase"]);
 	const reservationId = batch["reservationId"];
 	let reservation: ReservedLegacyFinish | undefined;
 	const reservationFields = ["reservationActorId", "reservationNextAt", "reservationRedialPhone", "reservationDelegateId"];
@@ -456,7 +462,8 @@ function parseBatch(value: unknown): Batch {
 					"operation",
 					"tables",
 					"statements",
-					...(generation ? ["campaignId"] : []),
+					...(generation ? ["campaignId", "generationActorId"] : []),
+					"repurchase",
 					...(finish ? ["scheduleId", "surveyQuestions", "recordingCall", "blockApprovalRequired", "reservationId", ...reservationFields] : []),
 				].includes(key),
 		) ||
@@ -622,7 +629,8 @@ function parseBatch(value: unknown): Batch {
 			: finish
 				? "telephony.schedule.finish"
 				: "telephony.schedule.edit",
-		...(generation ? { campaignId: Number(batch["campaignId"]) } : {}),
+		...(generation ? { campaignId: Number(batch["campaignId"]), generationActorId: Number(batch["generationActorId"]) } : {}),
+		...(repurchase ? { repurchase } : {}),
 		...(finish ? { scheduleId: Number(batch["scheduleId"]) } : {}),
 		...(blockApprovalRequired !== undefined ? { blockApprovalRequired } : {}),
 		...(recordingCall ? { recordingCall } : {}),
@@ -723,6 +731,13 @@ export function createTenantTransactionsRouter(
 			return reject(429, "TENANT_TRANSACTION_BUSY");
 		nonces.set(nonce, Number(timestamp) + windowMs);
 		try {
+			if (req.body?.operation === repurchaseOperation) {
+				const tenant = req.params["instance"]!;
+				const writing = !["list", "summary", "settings"].includes(req.body.action);
+				const tables = withWindowTables(tenant, scheduleHolidayTables(tenant, repurchaseTables, writing ? "check" : undefined), writing);
+				const data = await database().transaction(tenant, repurchaseOperation, tables, tx => runRepurchase(tx, req.body));
+				return res.set("Cache-Control", "no-store").json({ data });
+			}
 			if (req.body?.operation === operationalLogOperation) {
 				const tenant = req.params["instance"]!;
 				if (sharedInfotecConfigured(tenant)) return reject(403, "TENANT_OPERATIONAL_LOG_FORBIDDEN");
@@ -1207,6 +1222,8 @@ export function createTenantTransactionsRouter(
 						}
 					}
 					let historyId: number | undefined;
+					const repurchaseRequestId = !batch.reservation && await prepareLegacyRepurchase(tx, batch, verifyWindow);
+					const pendingEdit = repurchaseRequestId && batch.operation === "telephony.schedule.edit";
 					for (const [
 						statementIndex,
 						statement,
@@ -1226,7 +1243,9 @@ export function createTenantTransactionsRouter(
 							parameters[6] = queueAttemptPhone(reservedSchedule);
 							parameters[7] = reservedSchedule["AGENDA"] ?? null;
 						}
-						const result = claim && reservedClock && reservedSchedule && statementIndex === 1
+						const result = pendingEdit && statementIndex === 0
+							? { affectedRows: 1 } // Original row matched the locked read. Only the request and receipt are written.
+							: claim && reservedClock && reservedSchedule && statementIndex === 1
 							? { affectedRows: 1, insertId: await closeQueueHistory(tx, claim, Number(reservedSchedule["CLIENTE"]),
 								reservedClock.started, reservedClock.finished, Number(parameters[4]), queueAttemptPhone(reservedSchedule),
 								String(parameters[6])) }
@@ -1252,7 +1271,11 @@ export function createTenantTransactionsRouter(
 						if (statementIndex === 1 && verifyBatch) {
 							await requireGeneratedBatchWindow(tx, batch.campaignId!, parameters, result.insertId, result.affectedRows);
 						}
-						if (statementIndex === 0 && verifyWindow && !batch.reservation) {
+						if (statementIndex === 1 && batch.operation === "crm.campaign.generate") {
+							await guardGeneratedRepurchase(tx, batch.generationActorId!, batch.campaignId!, parameters,
+								result.insertId, result.affectedRows, batch.repurchase);
+						}
+						if (statementIndex === 0 && verifyWindow && !batch.reservation && !repurchaseRequestId) {
 							// The edit receipt carries the schedule id even for an operator-only update.
 							const scheduleId = batch.scheduleId ?? Number(batch.statements[1]?.params[2]);
 							await requirePersistedScheduleWindow(tx, scheduleId);
@@ -1260,6 +1283,7 @@ export function createTenantTransactionsRouter(
 						// Transport only acknowledgements, never driver metadata or SQL.
 						results.push({
 							affectedRows: result.affectedRows,
+							...(statementIndex === 0 && repurchaseRequestId ? { repurchaseRequestId } : {}),
 							...(batch.operation === "crm.customer.write" &&
 							Number.isSafeInteger(result.insertId) &&
 							Number(result.insertId) > 0
@@ -1272,7 +1296,7 @@ export function createTenantTransactionsRouter(
 						await recordTemporaryScheduleChange(tx, [batch.scheduleId!], "closed");
 						await completeCoverage(tx, [batch.scheduleId!]);
 					}
-					if (batch.operation === "telephony.schedule.edit" && (temporaryScheduleDestination(tx.tenant) || coverageEnabled(tx.tenant))) {
+					if (!pendingEdit && batch.operation === "telephony.schedule.edit" && (temporaryScheduleDestination(tx.tenant) || coverageEnabled(tx.tenant))) {
 						const update = batch.statements[0]!;
 						const whereId = /\bWHERE\s+cc\.CODIGO\s*=\s*\?/i.exec(update.sql);
 						if (whereId) {
@@ -1282,9 +1306,12 @@ export function createTenantTransactionsRouter(
 						}
 					}
 					if (claim && reservedClock && reservedSchedule && batch.reservation && historyId) {
-						const successorScheduleId = await createReservedLegacySuccessor(
+						const successor = await createReservedLegacySuccessor(
 							tx, batch.reservation, reservedSchedule, Number(batch.statements[1]!.params[4]), reservedClock.finished,
+							String(batch.statements[2]!.params[0]), batch.repurchase,
 						);
+						const successorScheduleId = typeof successor === "number" ? successor : null;
+						if (successor && typeof successor === "object") Object.assign(results[0] as object, successor);
 						if (reservedRuntime) {
 							await afterTelephonyFinish(tx, {
 								actorId: batch.reservation.actorId, scheduleId: batch.scheduleId!,
@@ -1337,6 +1364,10 @@ export function createTenantTransactionsRouter(
 							"TENANT_TRANSACTION_FAILED",
 							"UNKNOWN",
 						);
+			if (safe.code.startsWith("TENANT_REPURCHASE_")) {
+				return reject(safe.code.endsWith("_FORBIDDEN") ? 403 : safe.code.endsWith("_INVALID") ? 400 :
+					safe.code.endsWith("_UNAVAILABLE") ? 503 : 409, safe.code, safe.outcome);
+			}
 			if (safe.code.startsWith("TENANT_TELEPHONY_") && (
 				req.body?.operation === "telephony.runtime" || req.body?.reservationId
 			)) {

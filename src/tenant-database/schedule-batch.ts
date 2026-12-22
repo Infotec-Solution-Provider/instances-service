@@ -9,6 +9,7 @@ import { temporaryScheduleTable, temporaryScheduleEnabled, temporaryScheduleDest
 	captureTemporarySchedules, closeTemporarySchedule, readTemporaryReviews,
 	scheduleIsBusy, readTemporarySchedules, checkTemporaryWrites, temporaryOpenCalls, readTemporaryOutcomes } from "./schedule-temporary";
 import { TenantDatabaseError } from "./error";
+import { guardBatch, parseRepurchase, type RepurchaseConfirmation } from "./repurchase";
 import type { TenantTransaction } from "./transaction";
 
 export const scheduleBatchOperation = "crm.schedule.batchCreate";
@@ -31,7 +32,7 @@ type Selection = { scheduledAt: string; destination: Destination } & (
 );
 export type ScheduleBatchCommand = Actor & (
 	{ action: "options"; includeTemporary?: true } | { action: "receipt"; operationId: string } | { action: "review"; after: number } |
-	(Selection & ({ action: "preview" } | { action: "confirm"; operationId: string; version: string }))
+	(Selection & ({ action: "preview" } | { action: "confirm"; operationId: string; version: string; repurchase?: RepurchaseConfirmation }))
 );
 type SelectionCommand = Extract<ScheduleBatchCommand, { action: "preview" | "confirm" }>;
 
@@ -88,7 +89,7 @@ export function parseScheduleBatchCommand(value: unknown): ScheduleBatchCommand 
 	keys(input, [rescheduling ? "scheduleIds" : "customerIds", "scheduledAt", "destination",
 		...(regular ? ["priority"] : []),
 		...(rescheduling ? ["activeScheduleIds", "temporary", "resolveReview"] : []),
-		...(action === "confirm" ? ["operationId", "version"] : [])]);
+		...(action === "confirm" ? ["operationId", "version", "repurchase"] : [])]);
 	const { scheduledAt, version } = input;
 	const ids = input[rescheduling ? "scheduleIds" : "customerIds"];
 	if (!Array.isArray(ids) || !ids.length || ((!rescheduling || regular) && ids.length > 100) ||
@@ -125,7 +126,8 @@ export function parseScheduleBatchCommand(value: unknown): ScheduleBatchCommand 
 	if (action === "preview") return { ...selected, action };
 	if (!validOperation(operationId) || typeof version !== "string" || !/^[a-f0-9]{64}$/.test(version))
 		return fail("INVALID");
-	return { ...selected, action, operationId, version };
+	const repurchase = parseRepurchase(input["repurchase"]);
+	return { ...selected, action, operationId, version, ...(repurchase ? { repurchase } : {}) };
 }
 
 function parseDestination(value: unknown): Destination {
@@ -429,6 +431,15 @@ export async function runScheduleBatch(tx: TenantTransaction, input: ScheduleBat
 	const reviewResult = await review(tx, input, nunes, restricted, requestHash);
 	if ("saved" in reviewResult) return reviewResult.saved;
 	const { rows } = reviewResult;
+	const targets = rows.flatMap(row => row.item.reason || !row.item.customerId ||
+		row.item.original?.scheduledAt === input.scheduledAt.replace("T", " ") ? [] : [{
+			customerId: row.item.customerId, operatorId: row.operatorId, campaignId: row.campaignId, scheduleId: row.item.scheduleId,
+		}]);
+	const blocked = await guardBatch(tx, "BATCH", input.actorId, input.scheduledAt, targets, writing,
+		input.action === "confirm" ? input.repurchase : undefined);
+	for (const row of rows) {
+		if (!row.item.reason && row.item.customerId && blocked.has(row.item.customerId)) row.item.reason = "REPURCHASE_BLOCKED";
+	}
 	const eligible = rows.filter(row => row.item.reason === null);
 	const operationId = writing ? input.operationId : randomUUID();
 	const version = createHmac("sha256", key).update(JSON.stringify([
