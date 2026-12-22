@@ -1,5 +1,5 @@
 import { customerOffsetSql } from "./schedule-window";
-import { supersedeCoverage } from "./coverage-hooks";
+import { reconcileCoverage, supersedeCoverage } from "./coverage-hooks";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import { reservationRuntimeEnabled, reservationStorageAvailable, queueStorage } from "../telephony-runtime/queue-reservation-store";
 import { crmSchedulePhones, insertManualScheduleBatch } from "./schedule-create";
@@ -20,12 +20,14 @@ const publicTables = ["campanhasxoperadores", "ddd_operadores", "estados_operado
 
 type Row = Record<string, unknown>;
 type Destination = { kind: "current" | "public" } | { kind: "operator"; operatorId: number };
+type Priority = "normal" | "supervisor";
+const agendaValue = (priority: Priority) => priority === "supervisor" ? -250 : 1;
 type Actor = { actorId: number; sectorId: number | null };
 type Selection = { scheduledAt: string; destination: Destination } & (
 	{ customerIds: number[] } |
-	{ scheduleIds: number[]; activeScheduleIds: number[]; temporary: { expiresOn: string; priority: "normal" | "supervisor" } } |
+	{ scheduleIds: number[]; activeScheduleIds: number[]; temporary: { expiresOn: string; priority: Priority } } |
 	{ scheduleIds: number[]; activeScheduleIds: number[]; resolveReview: true } |
-	{ scheduleIds: number[]; activeScheduleIds: number[]; reschedule: true }
+	{ scheduleIds: number[]; activeScheduleIds: number[]; reschedule: true; priority?: Priority }
 );
 export type ScheduleBatchCommand = Actor & (
 	{ action: "options"; includeTemporary?: true } | { action: "receipt"; operationId: string } | { action: "review"; after: number } |
@@ -84,6 +86,7 @@ export function parseScheduleBatchCommand(value: unknown): ScheduleBatchCommand 
 	const rescheduling = "scheduleIds" in input;
 	const regular = rescheduling && !("temporary" in input) && !("resolveReview" in input);
 	keys(input, [rescheduling ? "scheduleIds" : "customerIds", "scheduledAt", "destination",
+		...(regular ? ["priority"] : []),
 		...(rescheduling ? ["activeScheduleIds", "temporary", "resolveReview"] : []),
 		...(action === "confirm" ? ["operationId", "version"] : [])]);
 	const { scheduledAt, version } = input;
@@ -92,8 +95,7 @@ export function parseScheduleBatchCommand(value: unknown): ScheduleBatchCommand 
 		!ids.every(isId) || new Set(ids).size !== ids.length ||
 		typeof scheduledAt !== "string" || !scheduledAt.includes("T") || !Number.isFinite(civilTime(scheduledAt)))
 		return fail("INVALID");
-	if (regular && "destination" in input) return fail("INVALID");
-	const destination: Destination = regular ? { kind: "current" } : parseDestination(input["destination"]);
+	const destination: Destination = regular && !("destination" in input) ? { kind: "current" } : parseDestination(input["destination"]);
 	const base = { ...actor, scheduledAt, destination };
 	const sorted = [...ids].sort((a, b) => a - b);
 	let selected: Actor & Selection;
@@ -103,7 +105,10 @@ export function parseScheduleBatchCommand(value: unknown): ScheduleBatchCommand 
 		if (!Array.isArray(active) || active.length > ids.length || !active.every(id => selectedIds.has(id)))
 			return fail("INVALID");
 		if (regular) {
-			selected = { ...base, scheduleIds: sorted, activeScheduleIds: active, reschedule: true };
+			const priority = input["priority"];
+			if (priority !== undefined && priority !== "normal" && priority !== "supervisor") return fail("INVALID");
+			selected = { ...base, scheduleIds: sorted, activeScheduleIds: active, reschedule: true,
+				...(priority ? { priority } : {}) };
 		} else if (input["resolveReview"] === true && !("temporary" in input) && ids.length === 1) {
 			selected = { ...base, scheduleIds: sorted, activeScheduleIds: active, resolveReview: true };
 		} else {
@@ -337,6 +342,7 @@ async function review(
 		const campaignId = visible ? Number(scheduleIds.length ? schedule?.["CAMPANHA"] : customer["COD_CAMPANHA"]) : 0;
 		const campaign = campaignById.get(campaignId);
 		const operatorId = visible ? effective(scheduleIds.length ? schedule : customer) : NaN;
+		const sameSlot = regular && originalOperator === operatorId && civilTime(schedule?.["scheduledAt"]) === civilTime(scheduledAt);
 		const publicDestination = operatorId === 0;
 		const operator = operators.get(operatorId);
 		const operatorAllowed = operator?.["ATIVO"] === "SIM" && (!scheduleIds.length || ["ATIVO","AMBOS","ADMIN"].includes(String(operator["NIVEL"]))) && (!restricted || Number(operator["SETOR"]) === input.sectorId);
@@ -352,7 +358,8 @@ async function review(
 		else if (!regular && !resolving && schedule && String(schedule["scheduledAt"] ?? "").startsWith("0000-"))
 			reason = "SCHEDULE_INVALID_ORIGINAL";
 		else if (resolving ? currentValidity !== "review" : Boolean(currentValidity)) reason = "SCHEDULE_VALIDITY";
-		else if (regular && civilTime(schedule?.["scheduledAt"]) === civilTime(scheduledAt)) reason = "SAME_DATE";
+		else if (sameSlot && (!input.priority ||
+			(schedule?.["AGENDA"] === agendaValue(input.priority) && schedule["ORDEM"] === 0))) reason = "SAME_DATE";
 		else if (customer["ATIVO"] !== "SIM") reason = "INACTIVE";
 		else if (pending.has(customerId)) reason = "PENDING";
 		else if (!campaign) reason = "CAMPAIGN";
@@ -367,7 +374,11 @@ async function review(
 				reason = windows.includes(null) ? null : windows.find(value => value !== "MISSING_SHIFT") ?? "NO_PUBLIC_OPERATOR";
 			}
 		} else if (!operatorAllowed) reason = "OPERATOR";
-		else reason = calendar.evaluate(shiftByOperator.get(operatorId), operatorId, offset, schedule ? id : undefined, regular);
+		else {
+			reason = calendar.evaluate(shiftByOperator.get(operatorId), operatorId, offset, schedule ? id : undefined, regular);
+			// Multiple calls released together already share a slot. Changing priority adds no appointment.
+			if (sameSlot && reason === "OCCUPIED") reason = null;
+		}
 		return {
 			item: { customerId: scheduleIds.length && !visible ? null : customerId,
 				name: visible || !scheduleIds.length ? name : `Ligação #${id}`,
@@ -422,6 +433,7 @@ export async function runScheduleBatch(tx: TenantTransaction, input: ScheduleBat
 	const operationId = writing ? input.operationId : randomUUID();
 	const version = createHmac("sha256", key).update(JSON.stringify([
 		scheduleBatchOperation, tx.tenant, input.actorId, input.sectorId, operationId, input.scheduledAt, input.destination, "temporary" in input ? input.temporary : null, "resolveReview" in input,
+		...("reschedule" in input && input.priority ? [input.priority] : []),
 		eligible.map(row => [row.item, row.campaignId, row.operatorId, row.customer, row.schedule]),
 	])).digest("hex");
 	if (!writing) return { items: rows.map(row => row.item), operationId, version: eligible.length ? version : null };
@@ -436,14 +448,25 @@ export async function runScheduleBatch(tx: TenantTransaction, input: ScheduleBat
 	if (triggers.length) return fail("UNAVAILABLE");
 	const items: { customerId: number; scheduleId: number }[] = [];
 	if ("reschedule" in input) {
+		const assignments = ["DT_AGENDAMENTO=?"];
+		const values: (string | number)[] = [input.scheduledAt.replace("T", " ")];
+		if (input.priority) {
+			assignments.push("AGENDA=?", "ORDEM=0");
+			values.push(agendaValue(input.priority));
+		}
+		if (input.destination.kind !== "current") {
+			assignments.push("OPERADOR=?");
+			values.push(input.destination.kind === "operator" ? input.destination.operatorId : 0);
+		}
 		const { affectedRows } = await tx.execute<{ affectedRows: number }>(
-			`UPDATE campanhas_clientes SET DT_AGENDAMENTO=? WHERE CODIGO IN (${marks(input.scheduleIds)}) AND CONCLUIDO='NAO'`,
-			[input.scheduledAt.replace("T", " "), ...input.scheduleIds],
+			`UPDATE campanhas_clientes SET ${assignments.join(",")} WHERE CODIGO IN (${marks(input.scheduleIds)}) AND CONCLUIDO='NAO'`,
+			[...values, ...input.scheduleIds],
 		);
 		if (affectedRows !== eligible.length) return fail("CHANGED");
+		if (input.destination.kind !== "current") await reconcileCoverage(tx, input.scheduleIds);
 		for (const row of eligible) items.push({ customerId: row.item.customerId!, scheduleId: row.item.scheduleId! });
 	} else if ("scheduleIds" in input) {
-		const agenda = "temporary" in input && input.temporary.priority === "supervisor" ? -250 : 1;
+		const agenda = agendaValue("temporary" in input ? input.temporary.priority : "normal");
 		if ("resolveReview" in input) await closeTemporarySchedule(tx, input.scheduleIds[0]!, input.actorId);
 		// Split statements to fit the transaction transport. The lot still commits as a unit.
 		const rowsPerStatement = 500;
@@ -471,7 +494,7 @@ export async function runScheduleBatch(tx: TenantTransaction, input: ScheduleBat
 		}))));
 	}
 	if (input.destination.kind === "public" && !("temporary" in input)) {
-		const onConflict = "resolveReview" in input ? " ON DUPLICATE KEY UPDATE schedule_id=VALUES(schedule_id)" : "";
+		const onConflict = "scheduleIds" in input ? " ON DUPLICATE KEY UPDATE schedule_id=VALUES(schedule_id)" : "";
 		await tx.execute(
 			`INSERT INTO ${scheduleBatchPublicTable} (schedule_id,customer_id,operation_id)
 			 VALUES ${items.map(() => "(?,?,?)").join(",")}${onConflict}`,
