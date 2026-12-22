@@ -204,6 +204,9 @@ function repository(options = {}) {
 			if (sql.startsWith("SELECT AGENDA_SABADO")) return [{ crmNow: "2026-12-15 08:45:00" }];
 			if (sql.startsWith("SELECT CAST(DATA AS CHAR)")) return [];
 			if (sql.startsWith("SELECT CAST(DT_AGENDAMENTO")) return options.busy ? [{ at: "2026-12-15 10:00:00" }] : [];
+			if (sql.includes("COLUMN_NAME='LIMITE_DIARIO_AGENDAMENTO'")) return options.individualLimit ? [{ COLUMN_NAME: "limite_diario_agendamento" }] : [];
+			if (sql.startsWith("SELECT CODIGO AS id,LIMITE_DIARIO_AGENDAMENTO")) return [{ id: 5, max: options.individualLimit }];
+			if (sql.startsWith("SELECT OPERADOR AS id, DATE_FORMAT")) return options.individualCounts ?? [];
 			if (sql.startsWith("SELECT CLIENTE,OPERADOR,CAST")) return [{ CLIENTE: 7, OPERADOR: 5, scheduledAt: "2026-12-15 10:00:00" }];
 			if (sql.startsWith("SELECT CODIGO,OPERADOR,CAMPANHA")) return [
 				{ CODIGO: 11, CAMPANHA: 3, OPERADOR: options.blank ? null : 5, CONCLUIDO: options.completed ? "SIM" : "NAO",
@@ -238,6 +241,20 @@ test("a preview checks the active customer and restricts alternate operators and
 	await assert.rejects(previewScheduleWindow(repository(historical).tx, { ...target, scheduleId: 11 }), forbidden);
 	const active = repository({ ...historical, claim: true });
 	assert.equal((await previewScheduleWindow(active.tx, { ...target, scheduleId: 11 })).reason, "CUSTOMER_HOURS");
+});
+
+test("the individual daily limit counts completed schedules without making their time unavailable", async t => {
+	activate(t);
+	const { tx, log } = repository({
+		role: "ADMIN", individualLimit: 2, individualCounts: [{ id: 5, date: "2026-12-15", amount: 2 }],
+	});
+	const time = { ...preview, scheduledAt: "2026-12-15T11:00:00" };
+	const result = await previewScheduleWindow(tx, time);
+	assert.equal(result.reason, "DAILY_LIMIT");
+	assert.match(result.nextAt, /^2026-12-16T/);
+	await assert.rejects(requirePersistedScheduleWindow(tx, 11), { code: "TENANT_SCHEDULE_WINDOW_BLOCKED" });
+	assert.ok(log.some(({ sql, args }) => sql.startsWith("SELECT OPERADOR AS id, DATE_FORMAT") &&
+		!sql.includes("CONCLUIDO") && args.at(-1) === 11 && sql.endsWith("LOCK IN SHARE MODE")));
 });
 
 test("writes check the selected operator again, excluding exactly the schedule being edited", async t => {

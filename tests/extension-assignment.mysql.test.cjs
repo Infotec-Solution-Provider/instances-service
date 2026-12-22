@@ -18,7 +18,7 @@ for (const port of [13555, 13480]) test(`extension writes serialize on MySQL ${p
     await db.query(`CREATE DATABASE \`${name}\`; USE \`${name}\`;
       CREATE TABLE parametros(CODIGO INT PRIMARY KEY) ENGINE=InnoDB;
       CREATE TABLE operadores(CODIGO INT PRIMARY KEY, HORARIO INT NULL DEFAULT NULL, ASTERISK_RAMAL VARCHAR(32), NOME VARCHAR(80), ATIVO VARCHAR(3)) ENGINE=InnoDB;
-      CREATE TABLE operadores_config_sip(COD_CONFIG_SIP INT PRIMARY KEY, COD_OPERADOR INT, RAMAL_SIP VARCHAR(32), KEY(COD_OPERADOR)) ENGINE=InnoDB;
+      CREATE TABLE operadores_config_sip(COD_CONFIG_SIP INT PRIMARY KEY, COD_OPERADOR INT, RAMAL_SIP VARCHAR(32), LOGIN_SIP VARCHAR(32), SENHA_SIP VARCHAR(32), KEY(COD_OPERADOR)) ENGINE=InnoDB;
       CREATE TABLE horarios(CODIGO INT PRIMARY KEY) ENGINE=InnoDB;
       INSERT INTO parametros VALUES(1);
       INSERT INTO horarios VALUES(1),(2);
@@ -33,6 +33,11 @@ for (const port of [13555, 13480]) test(`extension writes serialize on MySQL ${p
     assert.equal(results.find(result => result.conflict).conflict.operatorId, winner);
     assert.ok(!(await apply({ kind: "sip", operatorId: other, changes: { RAMAL_SIP: "2710" } })).conflict);
     assert.ok(!(await apply({ kind: "sip", operatorId: 3, changes: { RAMAL_SIP: "02710" } })).conflict);
+    const saved = await apply({ kind: "sip", operatorId: 3, changes: { SENHA_SIP: "fixture-only" } });
+    assert.equal(Object.hasOwn(saved, "SENHA_SIP"), false);
+    await apply({ kind: "sip", operatorId: 3, changes: { LOGIN_SIP: "updated-login" } });
+    const [[sip]] = await db.query("SELECT RAMAL_SIP,LOGIN_SIP,SENHA_SIP FROM operadores_config_sip WHERE COD_OPERADOR=3");
+    assert.deepEqual(sip, { RAMAL_SIP: "02710", LOGIN_SIP: "updated-login", SENHA_SIP: "fixture-only" });
     assert.equal((await apply({ kind: "shift", operatorId: 3, changes: { HORARIO: 1 }, expected: { HORARIO: 2 } })).conflict.operatorId, winner);
     const [[unchanged]] = await db.query("SELECT HORARIO FROM operadores WHERE CODIGO=3");
     assert.equal(unchanged.HORARIO, 2);

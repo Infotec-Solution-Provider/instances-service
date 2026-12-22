@@ -6,6 +6,7 @@ import type { TenantTransaction } from "../tenant-database/transaction";
 import { requireHolidaySchedulingAllowed } from "../tenant-database/schedule-holiday";
 import { requirePersistedScheduleWindow } from "../tenant-database/schedule-window";
 import { lockTelephonyOperator } from "../telephony-runtime/runtime";
+import { requireOperatorScheduleLimit } from "../tenant-database/operator-schedule-limit";
 import { delphiCandidatePhones, type DelphiQueueCandidate } from "../telephony-runtime/delphi-queue";
 import {
 	closeQueueHistory, deleteQueueReservation, ensureQueueCallFinished,
@@ -1052,6 +1053,7 @@ export async function validateSchedule(
 			Number(count?.["total"]) >= Number(params["LIMITE_AGENDAMENTO_DIA"])
 		)
 			return refuse("O limite diário de agendamentos foi atingido.");
+		await requireOperatorScheduleLimit(tx, actorId, next);
 		if (enabled(params["VALIDA_AGENDAMENTOS"])) {
 			const close = (
 				await tx.execute<Row[]>(

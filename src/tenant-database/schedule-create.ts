@@ -1,7 +1,7 @@
 import { TenantDatabaseError } from "./error";
 import type { TenantTransaction } from "./transaction";
 import { requireHolidaySchedulingAllowed } from "./schedule-holiday";
-import { requireScheduleWindow, scheduleWindowEnabled } from "./schedule-window";
+import { requireScheduleWindow } from "./schedule-window";
 
 export const scheduleCreateOperation = "crm.schedule.create";
 export const scheduleCreateTables = ["clientes", "operadores", "campanhas", "campanhas_clientes"];
@@ -48,7 +48,7 @@ export async function createSchedule(tx: TenantTransaction, input: ScheduleCreat
 	const nunes = tx.tenant === "nunes";
 	const sectorColumn = nunes ? ",SETOR" : "";
 	const operators = await tx.execute<Row[]>(
-		`SELECT CODIGO,ATIVO,NIVEL${sectorColumn} FROM operadores WHERE CODIGO IN (?,?) ORDER BY CODIGO ${scheduleWindowEnabled(tx.tenant) ? "FOR UPDATE" : "LOCK IN SHARE MODE"}`,
+		`SELECT CODIGO,ATIVO,NIVEL${sectorColumn} FROM operadores WHERE CODIGO IN (?,?) ORDER BY CODIGO FOR UPDATE`,
 		[input.actorId, input.operatorId],
 	);
 	const actor = operators.find(row => Number(row["CODIGO"]) === input.actorId);

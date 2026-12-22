@@ -1,5 +1,9 @@
 import { deactivationTables, runDeactivation } from "../tenant-database/user-deactivation";
 import { deactivationOperation, parseDeactivation } from "../tenant-database/user-deactivation-contract";
+import { operatorFiltersOperation, operatorFiltersTables, parseOperatorFiltersCommand, runOperatorFilters } from "../tenant-database/operator-filters";
+import {
+	operatorEmailProfileOperation, operatorEmailProfileTables, parseOperatorEmailProfileCommand, writeOperatorEmailProfile,
+} from "../tenant-database/operator-email-profile";
 import { createManualAttendance, manualAttendanceTables, parseManualAttendance, readManualAttendance } from "../tenant-database/manual-attendance";
 import { correctScheduleResult, parseResultCorrection, resultCorrectionTables } from "../tenant-database/result-correction";
 import { recordTemporaryScheduleChange, temporaryScheduleDestination, temporaryScheduleEnabled } from "../tenant-database/schedule-temporary";
@@ -888,6 +892,18 @@ export function createTenantTransactionsRouter(
 					deactivationTables, tx => runDeactivation(tx, command), queueDestination(instance));
 				return res.json({ data });
 			}
+			if (req.body?.operation === operatorFiltersOperation) {
+				const command = parseOperatorFiltersCommand(req.body);
+				const data = await database().transaction(req.params["instance"]!, operatorFiltersOperation,
+					operatorFiltersTables, tx => runOperatorFilters(tx, command));
+				return res.set("Cache-Control", "no-store").json({ data });
+			}
+			if (req.body?.operation === operatorEmailProfileOperation) {
+				const command = parseOperatorEmailProfileCommand(req.body);
+				const data = await database().transaction(req.params["instance"]!, operatorEmailProfileOperation,
+					operatorEmailProfileTables(command), tx => writeOperatorEmailProfile(tx, command));
+				return res.set("Cache-Control", "no-store").json({ data });
+			}
 			const batch = parseBatch(req.body);
 			const instance = req.params["instance"]!;
 			const guardWindow = scheduleWindowEnabled(instance);
@@ -1330,6 +1346,11 @@ export function createTenantTransactionsRouter(
 				return reject(status, safe.code, safe.outcome);
 			}
 			if (safe.code.startsWith("TENANT_USER_DEACTIVATION_")) {
+				const status = safe.code.endsWith("_FORBIDDEN") ? 403 : safe.code.endsWith("_NOT_FOUND") ? 404 :
+					safe.code.endsWith("_INVALID") ? 400 : safe.code.endsWith("_UNAVAILABLE") ? 503 : 409;
+				return reject(status, safe.code, safe.outcome);
+			}
+			if (/^TENANT_OPERATOR_(FILTERS|EMAIL_PROFILE)_/.test(safe.code)) {
 				const status = safe.code.endsWith("_FORBIDDEN") ? 403 : safe.code.endsWith("_NOT_FOUND") ? 404 :
 					safe.code.endsWith("_INVALID") ? 400 : safe.code.endsWith("_UNAVAILABLE") ? 503 : 409;
 				return reject(status, safe.code, safe.outcome);
