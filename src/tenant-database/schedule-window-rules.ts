@@ -44,6 +44,7 @@ interface Calendar {
 	saturday: boolean;
 	sunday: boolean;
 	dailyLimit: number;
+	individualDaily?: { limit: number; counts: ReadonlyMap<number, number> };
 	maxDays: number;
 	appointments: number[];
 }
@@ -128,6 +129,8 @@ export function evaluateScheduleWindow(calendar: Calendar, suggest = true): Wind
 			?? dayReason(Math.floor((at + lastOffset) / day));
 		if (closed) return closed;
 		if (calendar.dailyLimit > 0 && (counts.get(date) ?? 0) + recipients > calendar.dailyLimit) return "DAILY_LIMIT";
+		if (calendar.individualDaily && (calendar.individualDaily.counts.get(date) ?? 0) + recipients > calendar.individualDaily.limit)
+			return "DAILY_LIMIT";
 		if (!knownCommonHours && !fits(at, shifts)) return "OPERATOR_HOURS";
 		// The Delphi reference uses the operator's shift as the customer's local calling window.
 		if (!knownCommonHours && !localHours(at)) return "CUSTOMER_HOURS";
@@ -137,7 +140,8 @@ export function evaluateScheduleWindow(calendar: Calendar, suggest = true): Wind
 
 	result.reason = reason(requested);
 	result.allowed = result.reason === null;
-	if (result.allowed || !suggest || (calendar.dailyLimit > 0 && recipients > calendar.dailyLimit)) return result;
+	if (result.allowed || !suggest || (calendar.dailyLimit > 0 && recipients > calendar.dailyLimit) ||
+		(calendar.individualDaily && recipients > calendar.individualDaily.limit)) return result;
 	const first = Math.max(now, requested);
 	const last = Math.min(until, first + searchDays * day);
 	// The same local shifts repeat. Compute their minute intersection once, even when it is empty.

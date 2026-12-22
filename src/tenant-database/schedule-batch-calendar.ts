@@ -3,6 +3,7 @@ import {
 } from "./schedule-window-rules";
 import { TenantDatabaseError } from "./error";
 import type { TenantTransaction } from "./transaction";
+import { operatorScheduleCounts, operatorScheduleLimits } from "./operator-schedule-limit";
 
 type Row = Record<string, unknown>;
 const enabled = (value: unknown) => value === "S" || value === "SIM";
@@ -49,6 +50,8 @@ export async function readScheduleBatchCalendar(
 		holidays: new Set(holidays.map(row => row.date)),
 	};
 	const limit = enabled(settings["BLOQ_LIMITE_AGENDAMENTO_DIA"]) ? Number(settings["LIMITE_AGENDAMENTO_DIA"]) || 0 : 0;
+	const limits = await operatorScheduleLimits(tx, operatorIds, writing);
+	const individualCounts = await operatorScheduleCounts(tx, [...limits.keys()], date, date + day, writing);
 	const countByOperator = new Map<number, number>();
 	return {
 		evaluate(shift: Row | undefined, operatorId: number | null, offsetHours: number | null, scheduleId?: number,
@@ -56,10 +59,15 @@ export async function readScheduleBatchCalendar(
 			const count = operatorId === null ? 0 : countByOperator.get(operatorId) ?? 0;
 			const current = operatorId === null ? [] : appointments.get(operatorId) ?? [];
 			const alreadyCounted = keepsOperator && current.some(item => item.id === scheduleId && item.at >= date && item.at < date + day);
+			const individualLimit = operatorId === null ? undefined : limits.get(operatorId);
+			const dateKey = date / day;
+			const individualCount = operatorId === null ? 0 : individualCounts.get(operatorId)?.get(dateKey) ?? 0;
 			const result = evaluateScheduleWindow({
 				now, requested, offsetHours, ...allowedDays, shifts: enabledShifts(shift),
 				appointments: current.filter(item => item.id !== scheduleId).map(item => item.at),
 				dailyLimit: operatorId === null ? 0 : limit,
+				...(individualLimit ? { individualDaily: { limit: individualLimit,
+					counts: new Map([[dateKey, Math.max(0, individualCount - Number(alreadyCounted))]]) } } : {}),
 				batch: { offsets: offsetHours === null ? [] : [offsetHours], count: count + 1 },
 			}, false);
 			if (result.allowed && operatorId !== null && !alreadyCounted) countByOperator.set(operatorId, count + 1);

@@ -9,6 +9,7 @@ import {
 	evaluateScheduleWindow, lastCivilSecond, searchDays, slotDuration, type BatchWindowResult, type WindowResult,
 } from "./schedule-window-rules";
 import type { TenantTransaction } from "./transaction";
+import { operatorScheduleCounts, operatorScheduleLimits, requireOperatorScheduleLimit } from "./operator-schedule-limit";
 
 export const scheduleWindowOperation = "crm.schedule.window";
 export const batchWindowOperation = "crm.schedule.batchWindow";
@@ -200,11 +201,16 @@ async function readCalendar(
 	) : [];
 	const busy = appointments.map(row => civilTime(row.at));
 	if (busy.length > 30000 || busy.some(at => !Number.isFinite(at))) return fail("UNAVAILABLE");
+	const limit = input.operatorId > 0
+		? (await operatorScheduleLimits(tx, [input.operatorId], writing)).get(input.operatorId) : undefined;
+	const individual = limit ? await operatorScheduleCounts(tx, [input.operatorId], start,
+		Math.min(start + (writing ? 1 : searchDays + 1) * day, lastCivilSecond + 1000), writing, exclude) : undefined;
 	return evaluateScheduleWindow({
 		now, requested, offsetHours, shifts: enabledShifts(shift), ...(batch ? { batch } : {}),
 		saturday: enabled(settings["AGENDA_SABADO"]), sunday: enabled(settings["AGENDA_DOMINGO"]),
 		maxDays: Number(settings["DIAS_LIMITE_AGENDAMENTO"]) || 0,
 		dailyLimit: enabled(settings["BLOQ_LIMITE_AGENDAMENTO_DIA"]) ? Number(settings["LIMITE_AGENDAMENTO_DIA"]) || 0 : 0,
+		...(limit ? { individualDaily: { limit, counts: individual?.get(input.operatorId) ?? new Map() } } : {}),
 		holidays: new Set(holidays.map(row => row.date)), appointments: busy,
 	}, !writing);
 }
@@ -219,14 +225,14 @@ export async function lockScheduleOperator(tx: TenantTransaction, operatorId: un
 }
 
 export async function requireScheduleWindow(tx: TenantTransaction, input: Appointment) {
-	if (!scheduleWindowEnabled(tx.tenant)) return;
+	if (!scheduleWindowEnabled(tx.tenant))
+		return requireOperatorScheduleLimit(tx, input.operatorId, input.scheduledAt, input.scheduleId);
 	await lockScheduleOperator(tx, input.operatorId);
 	if (!(await readWindow(tx, input, true)).allowed) return fail("BLOCKED");
 }
 
 /** Re-read the actual persisted customer, owner and date under the same transaction before committing. */
 export async function requirePersistedScheduleWindow(tx: TenantTransaction, scheduleId: number) {
-	if (!scheduleWindowEnabled(tx.tenant)) return;
 	if (!validId(scheduleId)) return invalid();
 	const [row] = await tx.execute<Row[]>(
 		`SELECT CLIENTE,OPERADOR,CAST(DT_AGENDAMENTO AS CHAR) AS scheduledAt

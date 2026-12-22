@@ -20,6 +20,8 @@ import { batchWindowOperation, scheduleWindowOperation, whatsappScheduleOperatio
 import { operationalLogOperation, operationalLogTables } from "./operational-log-retention";
 import { erpPurchasesOperation } from "./erp-purchases-import";
 import { administrationActionsOperation } from "./administration-actions";
+import { operatorFiltersOperation } from "./operator-filters";
+import { operatorEmailProfileOperation } from "./operator-email-profile";
 
 export class TenantDatabase {
 	private readonly admission: TenantAdmission;
@@ -176,6 +178,8 @@ export class TenantDatabase {
 					operation === "crm.administration.transfer" ||
 					operation === administrationActionsOperation ||
 					operation === deactivationOperation ||
+					operation === operatorFiltersOperation ||
+					operation === operatorEmailProfileOperation ||
 					operation === noActionOperation ||
 					operation === noActionConfirmOperation ||
 					operation === "crm.customer.write" ||

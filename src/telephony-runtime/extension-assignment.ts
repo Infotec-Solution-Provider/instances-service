@@ -41,7 +41,7 @@ export function parseExtensionAssignment(input: unknown): Assignment {
         (changes["HORARIO"] !== null && !validId(changes["HORARIO"])) ||
         !expected || Object.keys(expected).length !== 1 || !Object.hasOwn(expected, "HORARIO")) throw bad();
   } else if (body.kind === "sip") {
-    if (expected || !Object.hasOwn(changes, "RAMAL_SIP") ||
+    if (expected || !Object.keys(changes).length ||
         Object.keys(changes).some(key => !sipFields.has(key))) throw bad();
   } else {
     if (Object.hasOwn(changes, "CODIGO") ||
@@ -110,7 +110,7 @@ export async function assignExtension(database: Pick<TenantDatabase, "transactio
     if (setsShift && shift && !(await tx.execute<unknown[]>("SELECT CODIGO FROM horarios WHERE CODIGO=? FOR UPDATE", [shift])).length)
       throw new TenantDatabaseError("TENANT_EXTENSION_SHIFT_UNAVAILABLE");
     const ramal = Object.hasOwn(changes, "ASTERISK_RAMAL") ? changes["ASTERISK_RAMAL"] : operator?.ASTERISK_RAMAL;
-    const ramalSip = kind === "sip" ? changes["RAMAL_SIP"] : sip[0]?.RAMAL_SIP;
+    const ramalSip = kind === "sip" && Object.hasOwn(changes, "RAMAL_SIP") ? changes["RAMAL_SIP"] : sip[0]?.RAMAL_SIP;
     const assignmentChanged = kind === "create" || (setsShift && shift !== operator?.HORARIO) ||
       (kind === "operator" && ramal !== operator?.ASTERISK_RAMAL) ||
       (kind === "sip" && ramalSip !== sip[0]?.RAMAL_SIP);
@@ -140,7 +140,7 @@ export async function assignExtension(database: Pick<TenantDatabase, "transactio
         if (!validId(configId)) throw changed();
         await tx.execute(`INSERT INTO operadores_config_sip(COD_CONFIG_SIP,COD_OPERADOR,${columns}) VALUES (?,?,${placeholders})`, [configId, id, ...bindings]);
       } else await tx.execute(`UPDATE operadores_config_sip SET ${setters} WHERE COD_CONFIG_SIP=? AND COD_OPERADOR=?`, [...bindings, configId, id]);
-      return { COD_CONFIG_SIP: configId, COD_OPERADOR: id, ...changes };
+      return { COD_CONFIG_SIP: configId, COD_OPERADOR: id };
     }
     // The registration form compares its edited snapshot, including the original password without exposing it.
     const compare = Object.entries(expected ?? {});
