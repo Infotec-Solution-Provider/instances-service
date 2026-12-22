@@ -4,6 +4,7 @@ const path = require("node:path");
 const test = require("node:test");
 const mysql = require("mysql2/promise");
 const isolatedMysqlPorts = require("./isolated-mysql-ports.cjs");
+const { coverageFixture, withCoverage } = require("./coverage-fixture.cjs");
 const { TenantDatabase } = require("../dist/tenant-database/tenant-database");
 const { tenantDatabaseConfig } = require("../dist/tenant-database/config");
 const { createTenantMysqlPool } = require("../dist/tenant-database/mysql-pool");
@@ -63,6 +64,27 @@ test("batch contract rejects repeated or oversized IDs, injected keys and invali
     { scheduledAt: "2027-02-30T10:00:00" }, { destination: { kind: "operator", operatorId: 0 } }, { tenant: "other" }]) {
     assert.throws(() => parseScheduleBatchCommand({ ...base, ...changes }), { code: "TENANT_SCHEDULE_BATCH_INVALID" });
   }
+});
+
+test("regular rescheduling accepts optional destination and priority only for the intended operation", () => {
+  const base = { ...pilot, action: "preview", scheduledAt: "2027-01-02T10:00:00" };
+  const move = { ...base, scheduleIds: [1] };
+  assert.deepEqual(parseScheduleBatchCommand(move).destination, { kind: "current" });
+  assert.equal(parseScheduleBatchCommand(move).priority, undefined);
+  for (const destination of [{ kind: "current" }, { kind: "public" }, { kind: "operator", operatorId: 2 }]) {
+    const command = parseScheduleBatchCommand({ ...move, destination, priority: "supervisor" });
+    assert.deepEqual(command.destination, destination);
+    assert.equal(command.priority, "supervisor");
+  }
+  assert.equal(parseScheduleBatchCommand({ ...move, priority: "normal" }).priority, "normal");
+  const explicit = { destination: { kind: "current" }, priority: "normal" };
+  for (const invalid of [
+    { ...move, priority: -250 }, { ...move, priority: null }, { ...move, priority: "urgent" },
+    { ...move, destination: { kind: "operator", operatorId: 0 } },
+    { ...move, destination: { kind: "public", operatorId: 2 } },
+    { ...base, ...explicit, customerIds: [10] }, { ...move, ...explicit, resolveReview: true },
+    { ...move, ...explicit, temporary: { expiresOn: "2027-01-02", priority: "supervisor" } },
+  ]) assert.throws(() => parseScheduleBatchCommand(invalid), { code: "TENANT_SCHEDULE_BATCH_INVALID" });
 });
 
 for (const port of isolatedMysqlPorts("SCHEDULE_BATCH_MYSQL_PORTS", [14355, 14380])) {
@@ -235,6 +257,79 @@ for (const port of isolatedMysqlPorts("SCHEDULE_BATCH_MYSQL_PORTS", [14355, 1438
       assert.equal(pageReview.items.filter(item => !item.reason).length, 100);
       const pageMoved = await send({ ...pageMove, action: "confirm", version: pageReview.version, operationId: pageReview.operationId });
       assert.deepEqual(pageMoved.items, pageSaved.items);
+
+      // A reassignment or priority change can keep the date, even without temporary scheduling.
+      const single = { scheduleIds: [firstId], scheduledAt: move.scheduledAt };
+      const assign = { ...single, destination: { kind: "operator", operatorId: 3 } };
+      const prepare = async change => {
+        const { items, version, operationId } = await send({ ...change, action: "preview" }, global);
+        assert.deepEqual(items.map(item => item.reason), change.scheduleIds.map(() => null));
+        return { ...change, action: "confirm", version, operationId };
+      };
+      const readSchedule = async () => (await admin.execute(
+        "SELECT OPERADOR,AGENDA,ORDEM,CAST(DT_AGENDAMENTO AS CHAR) AS due FROM campanhas_clientes WHERE CODIGO=?", [firstId],
+      ))[0][0];
+      await admin.execute("UPDATE campanhas_clientes SET AGENDA=-240,ORDEM=9 WHERE CODIGO=?", [firstId]);
+      await assert.rejects(send({ ...assign, action: "preview" }, { ...pilot, actorId: 2 }),
+        { code: "TENANT_SCHEDULE_BATCH_FORBIDDEN" });
+      assert.equal((await send({ ...assign, action: "preview" })).items[0].reason, "OPERATOR");
+      assert.equal((await send({ ...single, ...publicDestination, action: "preview" })).items[0].reason, "PUBLIC_UNAVAILABLE");
+      const reassign = await prepare(assign);
+      await admin.query("UPDATE operadores SET ATIVO='NAO' WHERE CODIGO=3");
+      await assert.rejects(send(reassign, global), { code: "TENANT_SCHEDULE_BATCH_CHANGED" });
+      await admin.query("UPDATE operadores SET ATIVO='SIM' WHERE CODIGO=3");
+      await send(reassign, global);
+      const reassigned = { OPERADOR: 3, AGENDA: -240, ORDEM: 9, due: nextDay + " 12:00:00" };
+      assert.deepEqual(await readSchedule(), reassigned);
+      assert.equal((await admin.query("SELECT OPERADOR FROM clientes WHERE CODIGO=10"))[0][0].OPERADOR, 2);
+
+      const supervisor = await prepare({ ...single, priority: "supervisor" });
+      await assert.rejects(send({ ...supervisor, priority: "normal" }, global), { code: "TENANT_SCHEDULE_BATCH_CHANGED" });
+      assert.deepEqual(await readSchedule(), reassigned);
+      const promoted = await send(supervisor, global);
+      assert.deepEqual(await send(supervisor, global), promoted);
+      await assert.rejects(send({ ...supervisor, priority: "normal" }, global), { code: "TENANT_SCHEDULE_BATCH_OPERATION_CONFLICT" });
+      assert.deepEqual(await readSchedule(), { ...reassigned, AGENDA: -250, ORDEM: 0 });
+      assert.equal((await send({ ...assign, action: "preview", priority: "supervisor" }, global)).items[0].reason, "SAME_DATE");
+
+      const toPublic = await prepare({ ...single, ...publicDestination, priority: "normal" });
+      await send(toPublic, global);
+      assert.deepEqual(await readSchedule(), { ...reassigned, OPERADOR: 0, AGENDA: 1, ORDEM: 0 });
+      const keepPublic = await prepare({ ...single, ...publicDestination, scheduledAt: nextDay + "T13:00:00" });
+      const published = await send(keepPublic, global);
+      assert.deepEqual(await send(keepPublic, global), published);
+      assert.deepEqual(await readSchedule(), { OPERADOR: 0, AGENDA: 1, ORDEM: 0, due: nextDay + " 13:00:00" });
+      assert.equal((await admin.execute(
+        "SELECT 1 FROM crm_schedule_batch_public_items WHERE schedule_id=? AND customer_id=10", [firstId],
+      ))[0].length, 1);
+
+      const mixed = await prepare({ ...move, scheduledAt: nextDay + "T16:00:00",
+        destination: { kind: "operator", operatorId: 3 }, priority: "supervisor" });
+      assert.deepEqual((await send(mixed, global)).items, result.items);
+      const [assigned] = await admin.execute(
+        "SELECT OPERADOR,AGENDA,ORDEM,CAST(DT_AGENDAMENTO AS CHAR) AS due FROM campanhas_clientes WHERE CODIGO IN (?,?)",
+        move.scheduleIds,
+      );
+      assert.deepEqual(assigned, move.scheduleIds.map(() => ({ ...reassigned, AGENDA: -250, ORDEM: 0, due: nextDay + " 16:00:00" })));
+      // Priority alone consumes no new slot, even for a shared release time.
+      const sameSlot = await prepare({ scheduleIds: move.scheduleIds, scheduledAt: mixed.scheduledAt, priority: "normal" });
+      await send(sameSlot, global);
+      assert.equal((await readSchedule()).AGENDA, 1);
+      const occupied = await send({ action: "preview", scheduleIds: [pageMove.scheduleIds[0]],
+        scheduledAt: mixed.scheduledAt, destination: mixed.destination, priority: "normal" }, global);
+      assert.equal(occupied.items[0].reason, "OCCUPIED");
+
+      const transfer = await coverageFixture(admin);
+      await withCoverage("nunes", async () => {
+        const coverageId = await transfer(firstId, "preserve");
+        const status = async () => (await admin.execute(
+          "SELECT status FROM crm_schedule_coverage_items WHERE coverage_id=?", [coverageId],
+        ))[0][0].status;
+        await send(await prepare({ ...assign, scheduledAt: mixed.scheduledAt, priority: "supervisor" }), global);
+        assert.equal(await status(), "active");
+        await send(await prepare({ ...single, scheduledAt: mixed.scheduledAt, destination: { kind: "operator", operatorId: 2 } }), global);
+        assert.equal(await status(), "moved");
+      });
     } finally {
       await db.close();
       await admin.query(`DROP DATABASE IF EXISTS \`${database}\``);
