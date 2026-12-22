@@ -1,4 +1,5 @@
 import { temporaryScheduleBlocked } from "../tenant-database/schedule-temporary";
+import { coverageBlocked } from "../tenant-database/coverage-hooks";
 import { runtimeMetrics } from "./metrics";
 export { runtimeMetrics } from "./metrics";
 import { createHash } from "node:crypto";
@@ -417,7 +418,7 @@ export async function executeRuntime(
 			)[0];
 			const schedule = (
 				await tx.execute<Row[]>(
-					`SELECT CLIENTE,OPERADOR,CONCLUIDO FROM campanhas_clientes WHERE CODIGO=?${automatic ? " AND DT_AGENDAMENTO<=NOW()" : ""} FOR UPDATE`,
+					`SELECT CLIENTE,OPERADOR,CONCLUIDO FROM campanhas_clientes WHERE CODIGO=?${automatic ? " AND DT_AGENDAMENTO<=@inpulse_crm_transfer_at" : ""} FOR UPDATE`,
 					[scheduleId],
 				)
 			)[0];
@@ -426,7 +427,8 @@ export async function executeRuntime(
 				Number(schedule["CLIENTE"]) !== customerId ||
 				Number(schedule["OPERADOR"]) !== actorId ||
 				schedule["CONCLUIDO"] !== "NAO" ||
-				customer?.["ATIVO"] !== "SIM" || await temporaryScheduleBlocked(tx, scheduleId)
+				customer?.["ATIVO"] !== "SIM" || await temporaryScheduleBlocked(tx, scheduleId) ||
+				await coverageBlocked(tx, scheduleId)
 			)
 				return fail("SCHEDULE_UNAVAILABLE");
 		}

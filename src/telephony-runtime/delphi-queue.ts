@@ -7,6 +7,8 @@ import { executeQueueStatement, type DelphiQueueFile, type QueueSqlParam, type Q
 import { lockQueueSchedule } from "./queue-reservation-store";
 import { temporaryScheduleTable, temporaryQueueEligible, temporaryScheduleBlocked } from "../tenant-database/schedule-temporary";
 import { scheduleBatchPublicTable } from "../tenant-database/schedule-batch";
+import { coverageEnabled } from "../tenant-database/coverage-config";
+import { coverageBlocked, coveragePublicCandidate, coverageQueueEligible } from "../tenant-database/coverage-hooks";
 
 type DelphiQueueStage = "q7" | "q-1" | "q0" | "q1" | "q2";
 export type DelphiQueueBranch = DelphiQueueStage | "redial";
@@ -63,6 +65,7 @@ interface QueueConfig {
   hasPublicAgendaPause: boolean;
   hasBatchPublic: boolean;
   hasTemporary: boolean;
+  hasCoverage: boolean;
 }
 
 interface AcquiredCandidate {
@@ -81,7 +84,7 @@ type QueuePass = { stage: DelphiQueueStage; batchPublicFallback?: true };
 function queuePasses(config: QueueConfig): QueuePass[] {
   const passes: QueuePass[] = phases.map(stage => ({ stage }));
   // Delphi q2 takes the second public candidate. A batch can leave a single normal item ready.
-  if (config.hasBatchPublic || config.hasTemporary) passes.push({ stage: "q2", batchPublicFallback: true });
+  if (config.hasBatchPublic || config.hasTemporary || config.hasCoverage) passes.push({ stage: "q2", batchPublicFallback: true });
   return passes;
 }
 const rereadFiles: Partial<Record<DelphiQueueBranch, DelphiQueueFile>> = {
@@ -186,6 +189,7 @@ function candidateQuery(
     where(noExclusions);
     if (config.hasTemporary) where(temporaryQueueEligible("cc"));
     const shared = phase === "q0" || phase === "q2";
+    if (config.hasCoverage) where(coverageQueueEligible("cc", shared), ...(shared ? [actorId] : []));
     if (shared) {
       // Delphi's OR with NULL followed by OPERADOR <> -2 accepts only literal 0.
       where("cc.OPERADOR = 0 AND c_.OPERADOR <> -2");
@@ -194,6 +198,7 @@ function candidateQuery(
       where(operatorGeography, actorId, actorId, actorId, actorId);
       if (batchPublicFallback) {
         const candidates: string[] = [];
+        if (config.hasCoverage) candidates.push(coveragePublicCandidate);
         if (config.hasBatchPublic) candidates.push(`EXISTS (SELECT 1 FROM ${scheduleBatchPublicTable} bi
           WHERE bi.schedule_id=cc.CODIGO AND bi.customer_id=cc.CLIENTE)`);
         if (config.hasTemporary) candidates.push(`EXISTS (SELECT 1 FROM ${temporaryScheduleTable} t
@@ -258,6 +263,7 @@ async function readQueueConfig(
     hasPublicAgendaPause: Number(row["hasPublicAgendaPause"]) === 1,
     hasBatchPublic: Number(row["hasBatchPublic"]) === 1,
     hasTemporary: Number(row["hasTemporary"]) === 1,
+    hasCoverage: coverageEnabled(tx.tenant),
   };
 }
 
@@ -289,7 +295,7 @@ export async function acquirePersonalSchedule(
     return fail("SCHEDULE_UNAVAILABLE");
   const startedAt = string(locked["DATA_HORA_LIG"]);
   if ((startedAt >= "1000-01-01" && string(locked["DATA_HORA_FIM"]) < startedAt) ||
-      await temporaryScheduleBlocked(tx, scheduleId))
+      await temporaryScheduleBlocked(tx, scheduleId) || await coverageBlocked(tx, scheduleId))
     return fail("SCHEDULE_UNAVAILABLE");
 
   const [config] = await executeQueueStatement<{ referenceAt: string; timeZoneByState: number; hasStatePriority: number }[]>(
@@ -386,6 +392,8 @@ export async function acquireDelphiQueueCandidate(
     if (stage === "q7") continue;
     const { sql: candidate, params: selectionParams } = candidateQuery(actorId, config, stage, exclusions, claimProjection, batchPublicFallback);
     const currentCampaignConditions = campaignConditions(config, stage, "current_campaign");
+    const shared = stage === "q0" || stage === "q2";
+    const coverageCheck = config.hasCoverage ? `\n  AND ${coverageQueueEligible("current_schedule", shared)}` : "";
     const currentCampaignJoin = currentCampaignConditions.length
       ? `\nSTRAIGHT_JOIN campanhas AS current_campaign ON current_campaign.CODIGO = chosen.CAMPANHA
   AND ${currentCampaignConditions.join("\n  AND ")}`
@@ -401,7 +409,7 @@ SET current_schedule.CONCLUIDO = 'SIM',
     current_schedule.OPERADOR_LIGACAO = IF(
       LAST_INSERT_ID(chosen.CODIGO + ${nullOperatorOffset} * (chosen.OPERADOR_LIGACAO IS NULL)) > 0,
       ?, current_schedule.OPERADOR_LIGACAO)
-WHERE current_schedule.CONCLUIDO = 'NAO'${config.hasTemporary ? `\n  AND ${temporaryQueueEligible('current_schedule')}` : ""}
+WHERE current_schedule.CONCLUIDO = 'NAO'${config.hasTemporary ? `\n  AND ${temporaryQueueEligible('current_schedule')}` : ""}${coverageCheck}
   AND current_schedule.CLIENTE = chosen.CLIENTE
   AND current_schedule.CAMPANHA = chosen.CAMPANHA
   AND current_schedule.OPERADOR <=> chosen.OPERADOR
@@ -413,7 +421,7 @@ WHERE current_schedule.CONCLUIDO = 'NAO'${config.hasTemporary ? `\n  AND ${tempo
   AND BINARY current_schedule.FONE1 <=> BINARY chosen.FONE1
   AND BINARY current_schedule.FONE2 <=> BINARY chosen.FONE2
   AND BINARY current_schedule.FONE3 <=> BINARY chosen.FONE3`;
-    const params = [...selectionParams, actorId];
+    const params = [...selectionParams, actorId, ...(config.hasCoverage && shared ? [actorId] : [])];
     const ack = await tx.execute<{ affectedRows: number; insertId: number | string }>(sql, params);
     const matched = ack.affectedRows;
     if (matched !== 0 && matched !== 1) return fail("RESERVATION_CHANGED");

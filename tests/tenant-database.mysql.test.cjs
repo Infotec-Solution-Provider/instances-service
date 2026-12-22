@@ -191,7 +191,7 @@ for (const [index, port] of require("./isolated-mysql-ports.cjs")("TENANT_MYSQL_
 								},
 							),
 							{
-								code: "TENANT_TRANSACTION_QUERY_FAILED",
+								code: "TENANT_DUPLICATE_KEY",
 								outcome: "NOT_COMMITTED",
 							},
 						);

@@ -16,6 +16,11 @@ import {
 } from "./administration-release";
 import { TenantDatabaseError } from "./error";
 import type { TenantTransaction } from "./transaction";
+import {
+	customerPickerTables,
+	parsePicker,
+	queryCustomers,
+} from "./customer-picker";
 
 export const administrationActionsOperation = "crm.administration.actions";
 const auditTable = "crm_administration_actions";
@@ -31,8 +36,16 @@ type Selection =
 	| { kind: "release"; ids: number[] }
 	| { kind: "block"; ids: number[]; decision: "approve" | "reject" };
 type Actor = { actorId: number };
+type CustomerSearch = {
+	action: "customers";
+	kind: Selection["kind"];
+	picker: ReturnType<typeof parsePicker>;
+	operatorId?: number;
+	campaignId?: number;
+};
 type Command = Actor &
 	(
+		| CustomerSearch
 		| { action: "receipt"; kind: Selection["kind"]; operationId: string }
 		| (Selection &
 				(
@@ -53,11 +66,33 @@ export function parseAdministrationAction(value: unknown): Command {
 		body["operation"] !== administrationActionsOperation ||
 		!validId(actorId) ||
 		(kind !== "release" && kind !== "block") ||
-		(action !== "preview" && action !== "apply" && action !== "receipt")
+		(action !== "preview" &&
+			action !== "apply" &&
+			action !== "receipt" &&
+			action !== "customers")
 	)
 		return invalid();
 	const selectionKey = kind === "block" ? "requestIds" : "customerIds";
 	const allowed = ["operation", "action", "kind", "actorId"];
+	if (action === "customers") {
+		allowed.push("criteria", "page", "campaignId");
+		if (kind === "release") allowed.push("operatorId");
+		const { operatorId, campaignId, criteria, page } = body;
+		if (
+			Object.keys(body).some((key) => !allowed.includes(key)) ||
+			(operatorId !== undefined && !validId(operatorId)) ||
+			(campaignId !== undefined && !validId(campaignId))
+		)
+			return invalid();
+		return {
+			actorId,
+			kind,
+			action,
+			picker: parsePicker({ criteria, page }, invalid),
+			...(operatorId !== undefined ? { operatorId } : {}),
+			...(campaignId !== undefined ? { campaignId } : {}),
+		};
+	}
 	if (action !== "receipt") {
 		allowed.push(selectionKey);
 		if (kind === "block") allowed.push("decision");
@@ -98,12 +133,25 @@ export function parseAdministrationAction(value: unknown): Command {
 }
 
 export function administrationActionTables(command: Command) {
+	if (command.action === "customers") {
+		const tables = customerPickerTables(command.picker.filters);
+		if (
+			command.kind === "block" ||
+			command.operatorId ||
+			command.campaignId
+		)
+			tables.push("campanhas_clientes");
+		if (command.kind === "block") tables.push("cliente_bloqueado");
+		if (command.operatorId) tables.push("fidelizacoes");
+		return tables;
+	}
 	if (command.action === "receipt") return ["operadores", auditTable];
-	const tables = command.kind === "release"
-		? RELEASE_TABLES
-		: command.decision === "approve"
-			? [...BLOCK_TABLES, ...BLOCK_APPROVE_TABLES]
-			: BLOCK_TABLES;
+	const tables =
+		command.kind === "release"
+			? RELEASE_TABLES
+			: command.decision === "approve"
+				? [...BLOCK_TABLES, ...BLOCK_APPROVE_TABLES]
+				: BLOCK_TABLES;
 	return command.action === "apply"
 		? ["operadores", auditTable, ...tables]
 		: ["operadores", ...tables];
@@ -198,9 +246,55 @@ async function readReceipt(
 	return receipt;
 }
 
+function searchCustomers(
+	tx: TenantTransaction,
+	command: CustomerSearch,
+	sector: number | null,
+) {
+	const clauses = ["cli.CODIGO>0"],
+		values: number[] = [];
+	if (sector !== null) {
+		clauses.push("cli.SETOR=?");
+		values.push(sector);
+	}
+	let from = "FROM clientes cli";
+	if (command.kind === "block") {
+		from =
+			"FROM cliente_bloqueado b JOIN campanhas_clientes cc ON cc.CODIGO=b.CODIGO_CAMPANHA_CLIENTE JOIN clientes cli ON cli.CODIGO=cc.CLIENTE";
+		clauses.push("b.BLOQUEADO='N'");
+		if (command.campaignId) {
+			clauses.push("cc.CAMPANHA=?");
+			values.push(command.campaignId);
+		}
+	} else {
+		if (command.operatorId) {
+			clauses.push(
+				"(cli.OPERADOR=? OR EXISTS (SELECT 1 FROM campanhas_clientes cc WHERE cc.CLIENTE=cli.CODIGO AND cc.OPERADOR=? AND cc.CONCLUIDO='NAO') OR EXISTS (SELECT 1 FROM fidelizacoes f WHERE f.CLIENTE=cli.CODIGO AND f.OPERADOR_CRIACAO=?))",
+			);
+			values.push(
+				command.operatorId,
+				command.operatorId,
+				command.operatorId,
+			);
+		}
+		if (command.campaignId) {
+			clauses.push(
+				"(cli.COD_CAMPANHA=? OR EXISTS (SELECT 1 FROM campanhas_clientes cc WHERE cc.CLIENTE=cli.CODIGO AND cc.CAMPANHA=? AND cc.CONCLUIDO='NAO'))",
+			);
+			values.push(command.campaignId, command.campaignId);
+		}
+	}
+	return queryCustomers(tx, command.picker, {
+		id: "cli.CODIGO",
+		from,
+		clauses,
+		values,
+	});
+}
+
 function validateReceipt(
 	receipt: Receipt,
-	command: Exclude<Command, { action: "preview" }>,
+	command: Exclude<Command, { action: "preview" | "customers" }>,
 	sector: number | null,
 ) {
 	if (
@@ -219,6 +313,8 @@ export async function runAdministrationAction(
 	try {
 		const applying = command.action === "apply";
 		const sector = await currentSector(tx, command.actorId, applying);
+		if (command.action === "customers")
+			return searchCustomers(tx, command, sector);
 
 		if (command.action !== "preview") {
 			const receipt = await readReceipt(tx, command.operationId);
@@ -241,7 +337,12 @@ export async function runAdministrationAction(
 			command.kind === "release"
 				? [auditTable, "campanhas_clientes", "fidelizacoes"]
 				: command.decision === "approve"
-					? [auditTable, "cliente_bloqueado", "clientes", ...BLOCK_APPROVE_TABLES]
+					? [
+							auditTable,
+							"cliente_bloqueado",
+							"clientes",
+							...BLOCK_APPROVE_TABLES,
+						]
 					: [auditTable, "cliente_bloqueado"];
 		const infrastructureBlocked = !(await auditAvailable(tx))
 			? "O registro de operações ainda não está habilitado nesta empresa."
@@ -323,7 +424,12 @@ export async function runAdministrationAction(
 		const affected =
 			review.kind === "release"
 				? await applyRelease(tx, review.value)
-				: await applyBlockDecision(tx, review.value, review.decision, command.actorId);
+				: await applyBlockDecision(
+						tx,
+						review.value,
+						review.decision,
+						command.actorId,
+					);
 		const result = await tx.execute<{ affectedRows: number }>(
 			`UPDATE ${auditTable} SET affected=?,review_json=? WHERE operation_id=? AND affected=0`,
 			[affected, JSON.stringify(review.value), command.operationId],

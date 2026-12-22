@@ -1,4 +1,5 @@
 import { recordTemporaryScheduleChange } from "./schedule-temporary";
+import { reconcileCoverage } from "./coverage-hooks";
 import { geoFields, geoOffsetSql } from "../geo/customer-time-zone";
 import { requireHolidaySchedulingAllowed } from "./schedule-holiday";
 import { TenantDatabaseError } from "./error";
@@ -316,6 +317,7 @@ export async function writeWhatsappSchedule(tx: TenantTransaction, input: Whatsa
 			[input.operatorId, date, input.scheduleId, input.customerId],
 		);
 		if (result.affectedRows !== 1) return fail("CHANGED");
+		await reconcileCoverage(tx, [input.scheduleId]);
 		await recordTemporaryScheduleChange(tx, [input.scheduleId], "changed");
 		return { scheduleId: input.scheduleId };
 	}
