@@ -91,6 +91,120 @@ test(
 			decision,
 		});
 
+		await admin.query(`
+			ALTER TABLE operadores ADD NOME VARCHAR(80);
+			ALTER TABLE clientes ADD COD_CAMPANHA INT, ADD OPERADOR INT, ADD FANTASIA VARCHAR(80), ADD CPF_CNPJ VARCHAR(20),
+				ADD CIDADE VARCHAR(60), ADD ESTADO CHAR(2), ADD AREA1 INT, ADD FONE1 VARCHAR(20), ADD AREA2 INT,
+				ADD FONE2 VARCHAR(20), ADD AREA3 INT, ADD FONE3 VARCHAR(20), ADD EMAIL VARCHAR(120), ADD COD_ERP VARCHAR(20),
+				ADD EMAIL2 VARCHAR(120), ADD IE_RG VARCHAR(30), ADD END_RUA VARCHAR(100), ADD BAIRRO VARCHAR(60),
+				ADD CEP VARCHAR(12), ADD COD_UNIDADE INT, ADD COD_MIDIA INT;
+			UPDATE operadores SET NOME='Operador local' WHERE CODIGO=8;
+			UPDATE clientes SET OPERADOR=8,COD_CAMPANHA=50 WHERE CODIGO=11;
+		`);
+		const picker = { campaignId: 50, criteria: { name: "Cliente" }, page: 1 };
+		const eligible = await run("customers", picker);
+		assert.equal(eligible.total, 4);
+		assert.deepEqual(eligible.items.map((item) => item.id), [11, 13, 14, 15]);
+		assert.equal(eligible.items[0].count, 3);
+		assert.equal(eligible.items[0].ownerName, "Operador local");
+		assert.equal(eligible.items[0].campaignName, "Campanha A");
+		assert.equal((await run("customers", { ...picker, campaignId: 51 })).total, 0);
+
+		// Os catálogos opcionais só existem a partir das consultas que os utilizam.
+		await admin.query(`
+			CREATE TABLE contatos (CODIGO INT PRIMARY KEY, CLIENTE INT, NOME VARCHAR(80), CARGO INT) ENGINE=InnoDB;
+			CREATE TABLE cargos (CODIGO INT PRIMARY KEY, DESCRICAO VARCHAR(80)) ENGINE=InnoDB;
+			CREATE TABLE unidades (CODIGO INT PRIMARY KEY, DESCRICAO VARCHAR(80)) ENGINE=InnoDB;
+			CREATE TABLE midias (CODIGO INT PRIMARY KEY, NOME VARCHAR(80)) ENGINE=InnoDB;
+			INSERT INTO cargos VALUES (1,'Compras'),(2,'Financeiro');
+			INSERT INTO contatos VALUES (1,11,'Ana Luz',1),(2,11,'Ana Silva',1),(3,11,'Leo Lima',2),
+				(4,12,'Ana Luz',1),(5,13,'Clara Costa',NULL);
+			INSERT INTO unidades VALUES (1,'Filial Centro');
+			INSERT INTO midias VALUES (2,'Jornal');
+			UPDATE clientes SET IE_RG='12.345-6', END_RUA='Rua Primavera', BAIRRO='Jardim Azul',
+				CEP='01.234-567', COD_UNIDADE=1, COD_MIDIA=2, COD_ERP='001', CPF_CNPJ='12345678901',
+				FONE3='33334444', EMAIL2='alternativo@example.org' WHERE CODIGO=11;
+			UPDATE clientes SET OPERADOR=-2, FONE2='99998888', CEP='10123456' WHERE CODIGO=13;
+			UPDATE clientes SET OPERADOR=0, COD_CAMPANHA=0, EMAIL='principal@example.org' WHERE CODIGO=14;
+			UPDATE clientes SET FONE1=' ', EMAIL=' ', CPF_CNPJ=' ', COD_ERP=' ' WHERE CODIGO=15;
+		`);
+		const filter = async (criteria, expected, campaignId = 50) => {
+			const result = await run("customers", { criteria, page: 1, campaignId });
+			assert.equal(result.total, expected.length, JSON.stringify(criteria));
+			assert.deepEqual(result.items.map(item => item.id), expected, JSON.stringify(criteria));
+			return result;
+		};
+		const contact = { contactName: "Ana", contactRole: "Compras" };
+		const matched = await filter(contact, [11]);
+		assert.equal(matched.items[0].count, 3); // Dois contatos, três pedidos. O cliente 12 pertence a outro setor.
+		await filter(contact, [], 51);
+		await filter({ contactName: "Ana", contactRole: "Financeiro" }, []);
+		await filter({ contactRole: "Financeiro" }, [11]);
+		await filter({ contactName: "Clara" }, [13]);
+		// Mesmo nome de cargo, códigos diferentes e cidades com prefixo comum.
+		await admin.query(`
+			INSERT INTO cargos VALUES (3, 'Compras');
+			INSERT INTO contatos VALUES (6,13,'Bianca Luz',3);
+			UPDATE clientes SET CIDADE='  São Paulo  ',ESTADO='SP' WHERE CODIGO=11;
+			UPDATE clientes SET CIDADE='São Paulo do Oeste',ESTADO='SP' WHERE CODIGO=13;
+			UPDATE clientes SET CIDADE='São Paulo',ESTADO='RS' WHERE CODIGO=14;
+		`);
+		const selected = await filter({ contactName: "Ana", contactRoleId: "1" }, [11]);
+		assert.equal(selected.items[0].count, 3);
+		await filter({ contactName: "Ana", contactRoleId: "2" }, []);
+		await filter({ contactRoleId: "3" }, [13]);
+		await filter({ contactRole: "Compras" }, [11, 13]);
+		await filter({ cityExact: "sao paulo", state: "sp" }, [11]);
+		await filter({ city: "São Paulo", state: "SP" }, [11, 13]);
+		await filter({ cityExact: "São Paulo", state: "RS" }, [14]);
+		await filter({ state: ["rs", "SP"] }, [11, 13, 14]);
+		// Não combinar o município de uma UF com a outra UF.
+		const byState = {
+			state: ["SP", "RS"],
+			cityExact: [
+				{ state: "SP", city: "São Paulo do Oeste" },
+				{ state: "RS", city: "sao paulo" },
+			],
+		};
+		await filter(byState, [13, 14]);
+		await filter({ ...byState, contactRoleId: ["1", "3"] }, [13]);
+		await filter({ state: "SP", cityExact: [
+			{ state: "sp", city: "sao paulo" },
+			{ state: "SP", city: "sao paulo do oeste" },
+		] }, [11, 13]);
+		const roles = await filter({ contactRoleId: ["1", "2", "3"] }, [11, 13]);
+		assert.equal(roles.items[0].count, 3);
+		await filter({ contactName: "Ana", contactRoleId: ["2", "3"] }, []);
+		await filter({ ownerId: ["7", "8"], unitId: ["1", "2"], mediaId: ["1", "2"], campaignId: ["50", "51"] }, [11]);
+		await filter({ assignment: ["operator", "representative"] }, [11, 13]);
+		await filter({ assignment: ["none", "representative"] }, [13, 14, 15]);
+		await filter({ assignment: ["none", "operator"], ownerId: ["7", "8"] }, [11]);
+		await filter({ ownerId: "8", unitId: "1", mediaId: "2", campaignId: "50" }, [11]);
+		await filter({ ownerId: "7" }, []);
+		await filter({ unitId: "2" }, []);
+		await filter({ mediaId: "1" }, []);
+		await filter({ campaignId: "51" }, []);
+		await filter({ campaignId: "50" }, [], 51);
+		const address = { stateRegistration: "2345", street: "Primav", neighborhood: "Azul", unit: "Centro", media: "Jorn" };
+		await filter(address, [11]);
+		for (const key of Object.keys(address)) {
+			await filter({ ...address, [key]: key === "stateRegistration" ? "999" : "Ausente" }, []);
+		}
+		await filter({ stateRegistration: "12.345-6" }, [11]);
+		await filter({ zipCode: "01234" }, [11]);
+		await filter({ zipCode: "01.234-567" }, [11]);
+		await filter({ zipCode: "01234-568" }, []);
+		await filter({ email: "alternativo" }, [11]);
+		await filter({ assignment: "operator" }, [11]);
+		await filter({ assignment: "representative" }, [13]);
+		await filter({ assignment: "none" }, [14, 15]);
+		for (const [field, present] of Object.entries({
+			hasDocument: [11], hasErpCode: [11], hasCampaign: [11], hasPhone: [11, 13], hasEmail: [11, 14],
+		})) {
+			await filter({ [field]: "yes" }, present);
+			await filter({ [field]: "no" }, [11, 13, 14, 15].filter(id => !present.includes(id)));
+		}
+
 		await assert.rejects(preview([1, 3]), {
 			code: "TENANT_ADMINISTRATION_SELECTION_CHANGED",
 		});
@@ -190,6 +304,8 @@ test(
 			code: "TENANT_ADMINISTRATION_SELECTION_CHANGED",
 		});
 		assert.equal((await preview([6])).executionAvailable, true);
+		assert.equal((await run("customers", picker)).items[0].count, 1);
+		assert.equal((await filter(contact, [11])).items[0].count, 1);
 
 		const [queue] = await admin.query(
 			"SELECT CODIGO,BLOQUEADO,CAST(DATA_HORA_CRIACAO AS CHAR) AS createdAt FROM cliente_bloqueado WHERE CODIGO IN (1,2,6) ORDER BY CODIGO",

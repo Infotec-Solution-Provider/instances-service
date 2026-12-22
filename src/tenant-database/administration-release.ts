@@ -1,4 +1,5 @@
 import { AdministrationFault, readSnapshot } from "./administration-snapshot";
+import { reconcileCoverage } from "./coverage-hooks";
 import type { Row } from "./administration-snapshot";
 import type { TenantTransaction } from "./transaction";
 
@@ -95,12 +96,14 @@ export async function applyRelease(
 ) {
 	const { schedules, loyalties } = review.effects;
 	if (schedules.length) {
+		const scheduleIds = schedules.map((row) => Number(row["CODIGO"]));
 		const result = await tx.execute<{ affectedRows: number }>(
 			`UPDATE campanhas_clientes SET OPERADOR=0 WHERE CODIGO IN (${slots(schedules)}) AND CONCLUIDO='NAO' AND NOT (OPERADOR <=> 0)`,
-			schedules.map((row) => Number(row["CODIGO"])),
+			scheduleIds,
 		);
 		if (result.affectedRows !== schedules.length)
 			throw new AdministrationFault("SELECTION_CHANGED");
+		await reconcileCoverage(tx, scheduleIds);
 	}
 	if (loyalties.length) {
 		const result = await tx.execute<{ affectedRows: number }>(

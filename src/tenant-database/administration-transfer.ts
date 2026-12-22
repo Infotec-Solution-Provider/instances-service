@@ -1,4 +1,5 @@
 import { recordTemporaryScheduleChange } from "./schedule-temporary";
+import { reconcileCoverage } from "./coverage-hooks";
 import {
 	AdministrationFault,
 	checkSchema,
@@ -217,7 +218,9 @@ export async function transferCustomers(
 					rows.length,
 				);
 		}
-		await recordTemporaryScheduleChange(tx, effects.schedules.map(row => Number(row["CODIGO"])), "changed");
+		const scheduleIds = effects.schedules.map(row => Number(row["CODIGO"]));
+		await reconcileCoverage(tx, scheduleIds);
+		await recordTemporaryScheduleChange(tx, scheduleIds, "changed");
 		await mutate(
 			"INSERT INTO crm_administration_transfers (operation_id,request_hash,actor_id,transfer_id,before_json,after_json,created_at) VALUES (?,?,?,?,?,?,UTC_TIMESTAMP())",
 			[

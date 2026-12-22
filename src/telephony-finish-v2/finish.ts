@@ -1,4 +1,6 @@
 import { recordTemporaryScheduleChange } from "../tenant-database/schedule-temporary";
+import { coverageEnabled } from "../tenant-database/coverage-config";
+import { completeCoverage, preserveCoveredPortfolio, reconcileCoverage } from "../tenant-database/coverage-hooks";
 import { createHash } from "node:crypto";
 import type { TenantTransaction } from "../tenant-database/transaction";
 import { requireHolidaySchedulingAllowed } from "../tenant-database/schedule-holiday";
@@ -187,9 +189,10 @@ export async function finishTelephonyV2(
 		!/^[a-f0-9]{64}$/.test(String(policy["preflight_revision"]))
 	)
 		return policyFailure();
+	const targets = coverageEnabled(tx.tenant) ? [...written, "crm_schedule_coverage_items"] : written;
 	const triggers = await tx.execute<Row[]>(
-		`SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE() AND EVENT_OBJECT_TABLE IN (${written.map(() => "?").join(",")}) LIMIT 1`,
-		written,
+		`SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE() AND EVENT_OBJECT_TABLE IN (${targets.map(() => "?").join(",")}) LIMIT 1`,
+		targets,
 	);
 	if (triggers.length)
 		return refuse(
@@ -242,6 +245,7 @@ export async function finishTelephonyV2(
 			(current["CONCLUIDO"] !== "NAO" && current["CONCLUIDO"] !== null))
 	)
 		return conflict();
+	const preserve = await preserveCoveredPortfolio(tx, scheduleId);
 	const result = (
 		await tx.execute<Row[]>(
 			"SELECT * FROM resultados WHERE CODIGO=? FOR UPDATE",
@@ -505,7 +509,13 @@ export async function finishTelephonyV2(
 				return conflict();
 		}
 	}
-	await loyaltyEffects(tx, current, result, params, actorId, now);
+	// A coverage never changes the author of the call, sale or history. A preserved
+	// assignment must not create a loyalty link to the substitute, even via a public claim.
+	if (!preserve) await loyaltyEffects(tx, current, result, params, actorId, now);
+	const assignToActor = !preserve && (
+		(enabled(policy["fidelize_on_sale"]) && enabled(result["EVENDA"])) ||
+		enabled(policy["first_contact_assignment"])
+	);
 	let successorScheduleId: number | null = null;
 	if (next) {
 		const owner =
@@ -542,12 +552,7 @@ export async function finishTelephonyV2(
 					"O responsável pelo reagendamento ficou indisponível.",
 				);
 		}
-		const finalOwnerId =
-			(enabled(policy["fidelize_on_sale"]) &&
-				enabled(result["EVENDA"])) ||
-			enabled(policy["first_contact_assignment"])
-				? actorId
-				: ownerId;
+		const finalOwnerId = assignToActor ? actorId : ownerId;
 		await validateSchedule(
 			tx,
 			params,
@@ -631,10 +636,7 @@ export async function finishTelephonyV2(
 		"UPDATE clientes SET POSSUI_ORCAMENTO='N',POSSUI_VENDA='N',DT_ULTIMO_ORCAMENTO_VENDA=NULL WHERE CODIGO=?",
 		[customer["CODIGO"]],
 	);
-	if (
-		(enabled(policy["fidelize_on_sale"]) && enabled(result["EVENDA"])) ||
-		enabled(policy["first_contact_assignment"])
-	) {
+	if (assignToActor) {
 		await tx.execute("UPDATE clientes SET OPERADOR=? WHERE CODIGO=?", [
 			actorId,
 			customer["CODIGO"],
@@ -645,7 +647,7 @@ export async function finishTelephonyV2(
 			[actorId, customer["CODIGO"]],
 		);
 	}
-	if (enabled(params["FIDELIZACAO_ZERO"])) {
+	if (!preserve && enabled(params["FIDELIZACAO_ZERO"])) {
 		const latest = (
 			await tx.execute<Row[]>(
 				"SELECT QTDE_FIDELIZAR,OPERADOR_CRIACAO FROM fidelizacoes WHERE CLIENTE=? ORDER BY CODIGO DESC LIMIT 1 FOR UPDATE",
@@ -663,7 +665,12 @@ export async function finishTelephonyV2(
 				[customer["CODIGO"], REDIAL_AGENDA, ...(claim && action === 1 && successorScheduleId ? [successorScheduleId] : [])],
 			);
 	}
-	await recompose(tx, customer, result, params, actorId, now, claim && action === 1 ? successorScheduleId : null);
+	if (!preserve) {
+		await recompose(tx, customer, result, params, actorId, now, claim && action === 1 ? successorScheduleId : null);
+		// Recomposition and the company policy can move another active coverage.
+		await reconcileCoverage(tx, schedules.filter(row => row["CONCLUIDO"] === "NAO" &&
+			Number(row["CODIGO"]) !== scheduleId).map(row => Number(row["CODIGO"])));
+	}
 	// Ownership can change during loyalty processing. Validate the final owner, not the caller.
 	if (c.scheduleDate && successorScheduleId) await requirePersistedScheduleWindow(tx, successorScheduleId);
 	if (c.survey) {
@@ -707,6 +714,7 @@ export async function finishTelephonyV2(
 		historyId,
 	});
 	if (claim) await deleteQueueReservation(tx, claim);
+	await completeCoverage(tx, [scheduleId]);
 	await recordTemporaryScheduleChange(tx, [scheduleId], "closed");
 	ack(
 		await tx.execute(

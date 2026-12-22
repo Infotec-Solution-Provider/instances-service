@@ -1,4 +1,5 @@
 import { customerOffsetSql } from "./schedule-window";
+import { supersedeCoverage } from "./coverage-hooks";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import { reservationRuntimeEnabled, reservationStorageAvailable, queueStorage } from "../telephony-runtime/queue-reservation-store";
 import { crmSchedulePhones, insertManualScheduleBatch } from "./schedule-create";
@@ -148,7 +149,7 @@ const label = (value: unknown, fallback: string) => String(value ?? "").trim() |
 const effectiveOperator = (destination: Destination, customer: Row | undefined) =>
 	destination.kind === "public" ? 0 : destination.kind === "operator" ? destination.operatorId : Number(customer?.["OPERADOR"]);
 
-async function publicAvailable(tx: TenantTransaction, restricted: boolean) {
+export async function publicAvailable(tx: TenantTransaction, restricted: boolean) {
 	if (restricted || !await reservationRuntimeEnabled(tx) || !await reservationStorageAvailable(tx)) return false;
 	const tables = await tx.execute<Row[]>(
 		`SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE()
@@ -157,7 +158,7 @@ async function publicAvailable(tx: TenantTransaction, restricted: boolean) {
 	return tables.length === publicTables.length;
 }
 
-async function readPublicOperators(tx: TenantTransaction, ids: number[], scheduledAt: string, lock: string, schedules = false) {
+export async function readPublicOperators(tx: TenantTransaction, ids: number[], scheduledAt: string, lock: string, schedules = false, absentId?: number) {
 	const target = schedules ? "cc.CODIGO" : "c.CODIGO";
 	const source = schedules ? "campanhas_clientes cc JOIN clientes c ON c.CODIGO=cc.CLIENTE" : "clientes c";
 	const campaign = schedules ? "cc.CAMPANHA" : "c.COD_CAMPANHA";
@@ -168,7 +169,8 @@ async function readPublicOperators(tx: TenantTransaction, ids: number[], schedul
 		 JOIN horarios h ON h.CODIGO=o.HORARIO
 		 JOIN campanhas ca ON ca.CODIGO=${campaign}
 		 WHERE ${target} IN (${marks(ids)}) AND c.OPERADOR <> -2
-		   AND DATE(ca.DATA_INI)<=DATE(?)
+		   AND DATE(ca.DATA_INI)<=DATE(${absentId ? "GREATEST(cc.DT_AGENDAMENTO,@inpulse_crm_transfer_at)" : "?"})
+		   ${absentId ? "AND o.CODIGO<>?" : ""}
 		   AND o.ATIVO='SIM' AND o.NIVEL IN ('ATIVO','AMBOS','ADMIN')
 		   AND NOT EXISTS (SELECT 1 FROM excecoes_cidade e WHERE e.CIDADE=c.CIDADE${lock})
 		   AND NOT EXISTS (SELECT 1 FROM excecoes_estado e WHERE e.ESTADO=c.ESTADO${lock})
@@ -180,7 +182,7 @@ async function readPublicOperators(tx: TenantTransaction, ids: number[], schedul
 		   AND (NOT EXISTS (SELECT 1 FROM estados_operadores s WHERE s.OPERADOR=o.CODIGO AND s.ESTADO<>''${lock})
 		     OR c.ESTADO='' OR EXISTS (SELECT 1 FROM estados_operadores s WHERE s.OPERADOR=o.CODIGO AND s.ESTADO=c.ESTADO${lock}))
 		 ORDER BY ${target},o.CODIGO${schedules ? "" : " LIMIT 10001"}${lock}`,
-		[...ids, scheduledAt.replace("T", " ")],
+		[...ids, absentId ?? scheduledAt.replace("T", " ")],
 	);
 	if (!schedules && rows.length > 10000) return fail("UNAVAILABLE");
 	const result = new Map<number, Row[]>();
@@ -459,6 +461,7 @@ export async function runScheduleBatch(tx: TenantTransaction, input: ScheduleBat
 				[input.scheduledAt.replace("T", " "), agenda,
 					...part.flatMap(row => [row.item.scheduleId!, row.operatorId]), ...scheduleIds],
 			);
+			await supersedeCoverage(tx, scheduleIds);
 			for (const row of part) items.push({ customerId: row.item.customerId!, scheduleId: row.item.scheduleId! });
 		}
 	} else {

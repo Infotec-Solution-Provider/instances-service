@@ -1,11 +1,16 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { randomBytes } = require("node:crypto");
+const { withCoverage, coverageFixture } = require("./coverage-fixture.cjs");
+const {
+  coverageBlocked, preserveCoveredPortfolio, reconcileCoverage, completeCoverage, supersedeCoverage,
+} = require("../dist/tenant-database/coverage-hooks");
 const mysql = require("mysql2/promise");
 const { compileDelphiQueueOrder } = require("../dist/telephony-runtime/delphi-queue-order");
 const { compileOrder } = require("../dist/catalog-ordering/ordering");
 const {
-  selectDelphiQueueCandidate, loadDelphiQueueSchedule, delphiCandidatePhones, DelphiQueueSelectionError,
+  selectDelphiQueueCandidate, acquireDelphiQueueCandidate, acquirePersonalSchedule,
+  loadDelphiQueueSchedule, delphiCandidatePhones, DelphiQueueSelectionError,
 } = require("../dist/telephony-runtime/delphi-queue");
 
 test("aceita a ordenação conhecida do Delphi e da web e recusa configuração ausente ou opaca", () => {
@@ -61,6 +66,33 @@ test("a trilha de seleção mantém os mesmos binds na ordem da execução", asy
     }]);
     assert.deepEqual(executed.at(-1), { sql: current.statements[0].sql, params: [41, 7] });
   }
+});
+
+test("a cobertura consulta apenas as empresas habilitadas e mantém os parâmetros da seleção e da reserva", async () => {
+  await withCoverage("enabled", async () => {
+    const disabled = { tenant: "disabled", execute: async () => assert.fail("Empresa sem migração") };
+    assert.equal(await preserveCoveredPortfolio(disabled, 41), false);
+    assert.equal(await coverageBlocked(disabled, 41), false);
+    await reconcileCoverage(disabled, [41]);
+    await completeCoverage(disabled, [41]);
+    await supersedeCoverage(disabled, [41]);
+    for (const tenant of ["disabled", "enabled"]) {
+      const statements = [];
+      const tx = { tenant, execute: async (sql, params) => {
+        assert.equal(sql.match(/\?/g)?.length ?? 0, params.length);
+        if (sql.includes("settings.ORDERBY")) return [{ referenceAt: "2026-12-18 09:00:00", ORDERBY: "cc.ordem" }];
+        return sql.startsWith("UPDATE") ? { affectedRows: 0 } : [];
+      } };
+      await acquireDelphiQueueCandidate(tx, 7, statements, { excludedIds: [22] });
+      const claims = statements.filter(item => item.reservesSchedule);
+      assert.equal(claims.length, tenant === "enabled" ? 5 : 4);
+      for (const { sql, delphiFile } of claims) {
+        assert.equal(sql.includes("crm_schedule_coverage_items"), tenant === "enabled");
+        assert.equal(sql.includes("ci.active_schedule_id=current_schedule.CODIGO"), tenant === "enabled");
+        assert.equal(sql.includes("cov.source_id=?"), tenant === "enabled" && ["q0.txt", "q2.txt"].includes(delphiFile));
+      }
+    }
+  });
 });
 
 const schema = [
@@ -121,6 +153,56 @@ async function add(connection, id, overrides = {}) {
   );
 }
 
+async function checkCoverageQueue(connection, tx) {
+  const transfer = await coverageFixture(connection);
+  await connection.beginTransaction();
+  try {
+    await connection.query("SET @inpulse_crm_transfer_at=NOW()");
+    await connection.query("INSERT INTO campanhasxoperadores VALUES (1,8)");
+    await add(connection, 91, { assigned: 0 });
+    const id = await transfer(91, "preserve");
+    const pick = async actor => (await selectDelphiQueueCandidate(tx, actor)).candidate?.row.CODIGO;
+    // A single non-priority public call, with neither of the Monitoria tables.
+    assert.equal(await pick(7), 91);
+    assert.equal(await pick(8), undefined);
+    assert.equal(await acquireDelphiQueueCandidate(tx, 8, []), null);
+    await connection.execute("UPDATE crm_schedule_coverages SET return_at=@inpulse_crm_transfer_at WHERE id=?", [id]);
+    assert.equal(await pick(7), undefined);
+    assert.equal(await acquireDelphiQueueCandidate(tx, 7, []), null);
+    await connection.query("UPDATE campanhas_clientes SET DT_AGENDAMENTO=DT_AGENDAMENTO+INTERVAL 1 HOUR WHERE CODIGO=91");
+    await reconcileCoverage(tx, [91]);
+    assert.equal(await pick(7), 91);
+    await connection.execute("UPDATE crm_schedule_coverages SET include_rescheduled=1 WHERE id=?", [id]);
+    assert.equal(await pick(7), undefined);
+    await connection.execute("UPDATE crm_schedule_coverages SET return_at=NULL WHERE id=?", [id]);
+    const acquired = await acquireDelphiQueueCandidate(tx, 7, []);
+    assert.equal(acquired.row.CODIGO, 91);
+    assert.equal(acquired.row.OPERADOR, 0);
+    assert.equal(acquired.row.OPERADOR_LIGACAO, 7);
+
+    await add(connection, 92);
+    const personal = await transfer(92, "preserve");
+    await connection.execute("UPDATE crm_schedule_coverages SET return_at=@inpulse_crm_transfer_at WHERE id=?", [personal]);
+    await assert.rejects(acquirePersonalSchedule(tx, 7, 92, []), { code: "TENANT_TELEPHONY_SCHEDULE_UNAVAILABLE" });
+    // A later assignment to the same operator cannot revive an old return.
+    await connection.query("UPDATE campanhas_clientes SET OPERADOR=8 WHERE CODIGO=92");
+    await reconcileCoverage(tx, [92]);
+    await connection.query("UPDATE campanhas_clientes SET OPERADOR=7 WHERE CODIGO=92");
+    assert.equal((await connection.query("SELECT status FROM crm_schedule_coverage_items WHERE schedule_id=92"))[0][0].status, "moved");
+    await transfer(92, "company");
+    await supersedeCoverage(tx, [92]);
+    await transfer(92, "preserve");
+    // A legacy finish can leave the same schedule number pending for the next contact.
+    await completeCoverage(tx, [92]);
+    const [rows] = await connection.query("SELECT status,active_schedule_id FROM crm_schedule_coverage_items WHERE schedule_id=92 ORDER BY coverage_id");
+    assert.deepEqual(rows.map(row => row.status), ["moved", "moved", "completed"]);
+    assert.ok(rows.every(row => row.active_schedule_id === null));
+  } finally {
+    await connection.rollback();
+    await connection.query("SET @inpulse_crm_transfer_at=NULL");
+  }
+}
+
 async function checkDatabase(port) {
   const name = "test_delphi_queue_" + randomBytes(6).toString("hex");
   const connection = await mysql.createConnection({
@@ -134,6 +216,7 @@ async function checkDatabase(port) {
     await connection.query(`USE \`${name}\``);
     await seed(connection);
     const tx = { tenant: "fixture", execute: async (sql, params) => (await connection.execute(sql, params))[0] };
+    await withCoverage(tx.tenant, () => checkCoverageQueue(connection, tx));
 
     await add(connection, 10, { status: "SIM", calling: 7, started: "2026-01-01 10:00:00" });
     await add(connection, 11, { status: "SIM", calling: 8, started: "2026-01-01 10:00:00" });

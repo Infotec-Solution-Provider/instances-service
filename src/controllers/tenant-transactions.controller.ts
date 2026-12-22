@@ -4,6 +4,11 @@ import { createManualAttendance, manualAttendanceTables, parseManualAttendance, 
 import { correctScheduleResult, parseResultCorrection, resultCorrectionTables } from "../tenant-database/result-correction";
 import { recordTemporaryScheduleChange, temporaryScheduleDestination, temporaryScheduleEnabled } from "../tenant-database/schedule-temporary";
 import { parseScheduleBatchCommand, runScheduleBatch, scheduleBatchEnabled, scheduleBatchOperation, scheduleBatchTables } from "../tenant-database/schedule-batch";
+import { coverageEnabled, coverageOperation, coverageDomainTables } from "../tenant-database/coverage-config";
+import { completeCoverage, reconcileCoverage } from "../tenant-database/coverage-hooks";
+import { parseCoverage } from "../tenant-database/coverage-command";
+import { pickerCatalogs } from "../tenant-database/customer-picker";
+import { runCoverage } from "../tenant-database/coverage";
 import { createSchedule, parseScheduleCreate, scheduleCreateOperation, scheduleCreateTables } from "../tenant-database/schedule-create";
 import { holidayBlockedCode, requireHolidaySchedulingAllowed, scheduleHolidayEnabled, scheduleHolidayTables } from "../tenant-database/schedule-holiday";
 import {
@@ -756,6 +761,18 @@ export function createTenantTransactionsRouter(
 				);
 				return res.status(201).json({ data });
 			}
+			if (req.body?.operation === coverageOperation) {
+				const instance = req.params["instance"]!;
+				if (!coverageEnabled(instance)) return reject(403, "TENANT_SCHEDULE_TRANSFER_DISABLED");
+				const command = parseCoverage(req.body);
+				const tables = command.action === "preview" || command.action === "confirm"
+					? [...coverageDomainTables, "horarios", "parametros", "feriados"] : coverageDomainTables;
+				const catalogs = command.action === "customers" ? pickerCatalogs(command.filters) : [];
+				const data = await database().transaction(instance, coverageOperation, [...tables, ...catalogs],
+					tx => runCoverage(tx, command, key));
+				if ("unconfirmed" in data) return reject(404, "TENANT_SCHEDULE_TRANSFER_NOT_FOUND");
+				return res.json({ data });
+			}
 			if (req.body?.operation === scheduleBatchOperation) {
 				const instance = req.params["instance"]!;
 				const command = parseScheduleBatchCommand(req.body);
@@ -1237,13 +1254,15 @@ export function createTenantTransactionsRouter(
 					if (batch.operation === "telephony.schedule.finish") {
 						await applyFinalizationBlockRequest(tx, batch.scheduleId!, batch.blockApprovalRequired);
 						await recordTemporaryScheduleChange(tx, [batch.scheduleId!], "closed");
+						await completeCoverage(tx, [batch.scheduleId!]);
 					}
-					if (batch.operation === "telephony.schedule.edit" && temporaryScheduleDestination(tx.tenant)) {
+					if (batch.operation === "telephony.schedule.edit" && (temporaryScheduleDestination(tx.tenant) || coverageEnabled(tx.tenant))) {
 						const update = batch.statements[0]!;
 						const whereId = /\bWHERE\s+cc\.CODIGO\s*=\s*\?/i.exec(update.sql);
 						if (whereId) {
 							const scheduleId = Number(update.params[update.sql.slice(0, whereId.index).split("?").length - 1]);
 							await recordTemporaryScheduleChange(tx, [scheduleId], "changed");
+							await reconcileCoverage(tx, [scheduleId]);
 						}
 					}
 					if (claim && reservedClock && reservedSchedule && batch.reservation && historyId) {
@@ -1326,6 +1345,13 @@ export function createTenantTransactionsRouter(
 				const status = safe.code.endsWith("_INVALID") ? 400
 					: safe.code.endsWith("_FORBIDDEN") ? 403
 					: safe.code.endsWith("_WRITE") ? 503 : 409;
+				return reject(status, safe.code, safe.outcome);
+			}
+			if (safe.code.startsWith("TENANT_SCHEDULE_TRANSFER_")) {
+				const status = safe.code.endsWith("_INVALID") ? 400
+					: safe.code.endsWith("_FORBIDDEN") || safe.code.endsWith("_DISABLED") ? 403
+					: safe.code.endsWith("_NOT_FOUND") ? 404
+					: safe.code.endsWith("_UNAVAILABLE") ? 503 : 409;
 				return reject(status, safe.code, safe.outcome);
 			}
 			if (safe.code.startsWith("TENANT_SCHEDULE_BATCH_")) {

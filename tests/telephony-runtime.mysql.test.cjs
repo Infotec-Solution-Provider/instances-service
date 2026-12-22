@@ -38,7 +38,7 @@ const {
 	parseRuntimeCommand,
 	runtimeTables,
 } = require("../dist/telephony-runtime/contract");
-for (const port of [13555, 13480])
+for (const port of require("./isolated-mysql-ports.cjs")("TELEPHONY_RUNTIME_MYSQL_PORTS", [13555, 13480]))
 	test(
 		`runtime MySQL ${port}: durable attempts, reviews, pauses and rollback`,
 		{ skip: process.env.RUN_TELEPHONY_RUNTIME_MYSQL !== "1" },

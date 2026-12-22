@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { reconcileCoverage } from "./coverage-hooks";
 import { compileDelphiQueueOrder } from "../telephony-runtime/delphi-queue-order";
 import { releaseUnstartedQueueReservation } from "../telephony-runtime/queue-reservations";
 import { queueStorage, reservedScheduleMatches, type QueueReservation } from "../telephony-runtime/queue-reservation-store";
@@ -232,6 +233,7 @@ async function apply(context: Context, command: Extract<DeactivationCommand, { a
       [...batch.flatMap(item => [item.scheduleId, item.destination]), ...batch.map(item => item.scheduleId), operatorId],
     );
     if (result.affectedRows !== batch.length) return fail("CHANGED");
+    await reconcileCoverage(tx, batch.map(item => item.scheduleId));
   }
   if (loyalty.length) await tx.execute(
     `UPDATE fidelizacoes SET QTDE_FIDELIZAR=0 WHERE CODIGO IN (${marks(loyalty)}) AND QTDE_FIDELIZAR>0`,
@@ -320,6 +322,7 @@ async function reviewCase(context: Context, command: Exclude<DeactivationCommand
        AND (CONCLUIDO='NAO' OR CONCLUIDO IS NULL) AND COALESCE(OPERADOR_LIGACAO,0)=0`, [destination, item.id, operatorId],
     );
     if (result.affectedRows !== 1) return fail("CHANGED");
+    await reconcileCoverage(tx, [item.id]);
   }
   await tx.execute(
     `UPDATE ${reviewTable} SET actor_id=?,destination=?,resolved_at=UTC_TIMESTAMP() WHERE operation_id=? AND schedule_id=?`,

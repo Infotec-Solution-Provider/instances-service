@@ -4,6 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const mysql = require("mysql2/promise");
 const { randomUUID, createHash } = require("node:crypto");
+const { withCoverage, coverageFixture } = require("./coverage-fixture.cjs");
 const {
 	finishTelephonyV2,
 	finishV2Tables,
@@ -196,6 +197,62 @@ for (const port of ports)
 					[{ RESULTADO: 9, TELEFONE: "", DATAHORA_FIM: "2026-11-13 10:00:00" }]);
 				assert.deepEqual((await conn.query("SELECT OPERADOR,OPERADOR_LIGACAO,CONCLUIDO,RESULTADO FROM campanhas_clientes WHERE CODIGO=41"))[0],
 					[{ OPERADOR: 0, OPERADOR_LIGACAO: 7, CONCLUIDO: "SIM", RESULTADO: 9 }]);
+			});
+			await t.test("coverage follows the saved rule, including public claims, without changing sale authorship", async () => {
+				const transfer = await coverageFixture(conn);
+				await withCoverage(tx.tenant, async () => {
+					for (const rule of ["preserve", "company", null]) {
+						await reset();
+						await conn.query("DELETE FROM crm_schedule_coverage_items");
+						await conn.query("UPDATE clientes SET OPERADOR=8");
+						await conn.query("UPDATE parametros SET CARTEIRA_FIXA_OPERADOR='S'");
+						await conn.query("UPDATE resultados SET EVENDA='SIM'");
+						await conn.query("UPDATE telephony_finish_policy SET sale_enabled=1,fidelize_on_sale=1,first_contact_assignment=1");
+						await conn.query(`INSERT INTO campanhas_clientes
+							(CODIGO,CLIENTE,CAMPANHA,OPERADOR,DT_AGENDAMENTO,CONCLUIDO,AGENDA,ORDEM)
+							VALUES (42,3,2,9,'2026-11-15 10:00:00','NAO',1,5)`);
+						await transfer(42, "preserve");
+						const command = input({ sale: { description: "Venda", value: "125.50", paymentMethod: "PIX", proposalIds: [] } });
+						if (rule === "preserve") {
+							command.reservationId = randomUUID();
+							await conn.query("UPDATE campanhas_clientes SET OPERADOR=0,OPERADOR_LIGACAO=7,CONCLUIDO='SIM' WHERE CODIGO=41");
+							const [history] = await conn.query(`INSERT INTO historico_cli (CLIENTE,CC_CODIGO,RESULTADO,DATAHORA_INICIO)
+								VALUES(3,41,0,'2026-11-13 09:00:00')`);
+							await conn.execute(`INSERT INTO telephony_queue_reservations
+								(schedule_id,operator_id,reservation_id,history_id,original_owner,original_concluded,branch,reserved_at)
+								VALUES (41,7,?,?,0,'NAO','q2',NOW())`, [command.reservationId, history.insertId]);
+						}
+						if (rule) await transfer(41, rule);
+						await conn.execute("UPDATE crm_schedule_coverage_settings SET rule=?,revision=revision+1",
+							[rule === "preserve" ? "company" : "preserve"]);
+						const receipt = await run(command);
+						assert.deepEqual(await run(command), receipt);
+						assert.deepEqual((await conn.query("SELECT OPERADOR FROM compras"))[0], [{ OPERADOR: 7 }]);
+						assert.deepEqual((await conn.query("SELECT OPERADOR_LIGACAO FROM campanhas_clientes WHERE CODIGO=41"))[0], [{ OPERADOR_LIGACAO: 7 }]);
+						assert.equal((await conn.query("SELECT OPERADOR FROM clientes"))[0][0].OPERADOR, rule === "preserve" ? 8 : 7);
+						assert.equal((await conn.query("SELECT OPERADOR FROM campanhas_clientes WHERE CODIGO=42"))[0][0].OPERADOR, rule === "preserve" ? 9 : 7);
+						assert.equal((await conn.query("SELECT COUNT(*) AS total FROM fidelizacoes"))[0][0].total, rule === "preserve" ? 0 : 1);
+						assert.ok(receipt.successorScheduleId);
+						const [items] = await conn.query("SELECT schedule_id,status,active_schedule_id FROM crm_schedule_coverage_items ORDER BY schedule_id");
+						assert.deepEqual(items, [
+							...(rule ? [{ schedule_id: 41, status: "completed", active_schedule_id: null }] : []),
+							{ schedule_id: 42, status: rule === "preserve" ? "active" : "moved", active_schedule_id: rule === "preserve" ? 42 : null },
+						]);
+					}
+					await reset();
+					await conn.query("DELETE FROM crm_schedule_coverage_items");
+					await conn.query("UPDATE clientes SET OPERADOR=8");
+					await conn.query("UPDATE parametros SET FIDELIZACAO_ZERO='S'");
+					await conn.query("UPDATE resultados SET FIDELIZARCOTACAO='NAO',ECONTATO='NAO',COD_ACAO=10");
+					await conn.query(`INSERT INTO fidelizacoes(cliente,cc_codigo,cod_origem,qtde_fidelizar,dt_criacao,operador_criacao)
+						VALUES(3,41,0,0,'2026-11-12 10:00:00',7)`);
+					await conn.query(`INSERT INTO campanhas_clientes(CODIGO,CLIENTE,CAMPANHA,OPERADOR,CONCLUIDO,FIDELIZA)
+						VALUES (42,3,2,9,'NAO','S')`);
+					await transfer(41, "preserve");
+					await run(input());
+					assert.deepEqual((await conn.query("SELECT OPERADOR,FIDELIZA FROM campanhas_clientes WHERE CODIGO=42"))[0],
+						[{ OPERADOR: 9, FIDELIZA: "S" }]);
+				});
 			});
 			await t.test("holiday refusal rolls back explicit finish and preserves an applied receipt after the policy changes", async () => {
 				await reset();

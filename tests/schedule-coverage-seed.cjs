@@ -1,0 +1,86 @@
+// Shared by the MySQL domain tests and the opt-in signed HTTP integration test.
+const setup = `
+  CREATE TABLE operadores (CODIGO INT PRIMARY KEY,NOME VARCHAR(60),ATIVO CHAR(3),NIVEL VARCHAR(8),
+    SETOR INT,HORARIO INT,LIGA_REPRESENTANTE CHAR(1)) ENGINE=InnoDB;
+  INSERT INTO operadores VALUES (1,'Admin','SIM','ADMIN',2,1,'N'), (2,'Ana','SIM','ATIVO',2,1,'N'),
+    (3,'Bruno','SIM','ATIVO',2,1,'N'),(4,'Carla','SIM','ATIVO',2,1,'N'),
+    (5,'Admin B','SIM','ADMIN',3,1,'N'),(6,'Ausente','NAO','ATIVO',2,1,'N');
+  CREATE TABLE horarios (CODIGO INT PRIMARY KEY,HORARIO_1 CHAR(3),ENTRADA_1 TIME,SAIDA_1 TIME) ENGINE=InnoDB;
+  INSERT INTO horarios VALUES (1,'SIM','08:00:00','18:00:00');
+  CREATE TABLE parametros (CODIGO INT PRIMARY KEY,AGENDA_SABADO CHAR(3),AGENDA_DOMINGO CHAR(3),AGENDA_FERIADO CHAR(3),
+    DIAS_LIMITE_AGENDAMENTO INT,BLOQ_LIMITE_AGENDAMENTO_DIA CHAR(3),LIMITE_AGENDAMENTO_DIA INT,
+    ORDERBY VARCHAR(80),SEQUENCIADEORDENACAO VARCHAR(80),ORDENACAO_APENAS_CIDADE CHAR(1),FUSO_HORARIO CHAR(1)) ENGINE=InnoDB;
+  INSERT INTO parametros VALUES (1,'SIM','SIM','SIM',40,'S',20,'cc.Agenda',NULL,'N','N');
+  CREATE TABLE feriados (DATA DATE PRIMARY KEY) ENGINE=InnoDB;
+  CREATE TABLE campanhas (CODIGO INT PRIMARY KEY,NOME VARCHAR(60),PAUSADA CHAR(3),PAUSAR_AG_PUBLICA CHAR(3),DATA_INI DATETIME) ENGINE=InnoDB;
+  INSERT INTO campanhas VALUES (4,'Varejo','NAO','NAO','2020-01-01'),(5,'Suporte','NAO','NAO','2020-01-01');
+  CREATE TABLE clientes (CODIGO INT PRIMARY KEY,ATIVO CHAR(3),OPERADOR INT,COD_CAMPANHA INT,RAZAO VARCHAR(50),
+    FANTASIA VARCHAR(50),ESTADO CHAR(2),CIDADE VARCHAR(50),COD_ERP VARCHAR(20),SEGMENTO INT,SETOR INT,
+    AREA1 INT,FONE1 VARCHAR(12),AREA2 INT,FONE2 VARCHAR(12),AREA3 INT,FONE3 VARCHAR(12),
+    PESSOA ENUM('FIS','JUR'),EMAIL VARCHAR(150),EMAIL2 VARCHAR(150),CPF_CNPJ VARCHAR(18),DATACAD DATETIME,
+    GRUPO INT,ORIGEM INT) ENGINE=InnoDB DEFAULT CHARSET=latin1;
+  INSERT INTO clientes (CODIGO,ATIVO,OPERADOR,COD_CAMPANHA,RAZAO,FANTASIA,ESTADO,CIDADE,SETOR,AREA1,FONE1) VALUES
+    (10,'SIM',3,4,'Sol Ltda','Loja Sol','RS','Cidade A',2,54,'900000000'),
+    (11,'SIM',2,4,'Casa Flora','Flora','RS','Cidade B',3,54,'900000001');
+  UPDATE clientes SET PESSOA='JUR',DATACAD='2020-02-13 23:59:59',CPF_CNPJ='00.123.456/0001-78',
+    EMAIL='sol@example.test',AREA2=11,FONE2='98765-4321',FONE3='21976540000',SEGMENTO=2,
+    COD_ERP='ERP10',GRUPO=3,ORIGEM=8 WHERE CODIGO=10;
+  CREATE TABLE grupos (CODIGO INT PRIMARY KEY,DESCRICAO VARCHAR(35)) ENGINE=InnoDB;
+  CREATE TABLE origens_sgr (CODIGO INT PRIMARY KEY,DESCRICAO VARCHAR(35)) ENGINE=InnoDB;
+  CREATE TABLE segmentos (CODIGO INT PRIMARY KEY,NOME VARCHAR(50)) ENGINE=InnoDB;
+  INSERT INTO grupos VALUES (3,'Lojas');
+  INSERT INTO origens_sgr VALUES (8,'Portal');
+  INSERT INTO segmentos VALUES (2,'Alimentos');
+  CREATE TABLE campanhas_clientes (CODIGO INT PRIMARY KEY,CLIENTE INT,CAMPANHA INT,
+    OPERADOR INT,DT_AGENDAMENTO DATETIME,CONCLUIDO CHAR(3),AGENDA INT,ORDEM INT,OPERADOR_LIGACAO INT,RESULTADO INT,
+    \`MANUAL\` CHAR(1),FONE1 VARCHAR(12),DATA_HORA_LIG DATETIME,DATA_HORA_FIM DATETIME,DT_RESULTADO DATE,FIDELIZA CHAR(1),
+    INDEX por_cliente (CLIENTE),INDEX agenda_operador (OPERADOR,DT_AGENDAMENTO)) ENGINE=InnoDB;
+  CREATE TABLE fidelizacoes (CODIGO INT PRIMARY KEY,CLIENTE INT,OPERADOR_CRIACAO INT,QTDE_FIDELIZAR INT) ENGINE=InnoDB;
+  INSERT INTO fidelizacoes VALUES (1,10,3,9);
+  CREATE TABLE campanhasxoperadores (CAMPANHA INT,OPERADOR INT,PRIMARY KEY(CAMPANHA,OPERADOR)) ENGINE=InnoDB;
+  INSERT INTO campanhasxoperadores VALUES (4,2),(4,3),(4,4),(5,2),(5,3),(5,4);
+  CREATE TABLE ddd_operadores (OPERADOR INT,DDD INT) ENGINE=InnoDB;
+  CREATE TABLE estados_operadores (OPERADOR INT,ESTADO CHAR(2)) ENGINE=InnoDB;
+  CREATE TABLE excecoes_cidade (CIDADE VARCHAR(50)) ENGINE=InnoDB;
+  CREATE TABLE excecoes_estado (ESTADO CHAR(2)) ENGINE=InnoDB;
+  CREATE TABLE excecoes (COD_ERP VARCHAR(20)) ENGINE=InnoDB;
+  CREATE TABLE excecoes_segmentos (SEGMENTO INT) ENGINE=InnoDB;
+  CREATE TABLE telephony_runtime_policy (id INT PRIMARY KEY, enabled TINYINT) ENGINE=InnoDB;
+  INSERT INTO telephony_runtime_policy VALUES (1,1);
+  CREATE TABLE telephony_queue_reservations (schedule_id INT PRIMARY KEY) ENGINE=InnoDB;
+`;
+
+async function seed(admin, day, loadDay) {
+	const entries = [
+		[101, 10, 4, 2, "2020-01-03 15:00:00", "NAO", -240, 17],
+		[102, 10, 5, 2, day + " 09:00:00", "NAO", 1, 6],
+		[103, 11, 4, 2, day + " 10:00:00", "NAO", 1, 3],
+		[104, 11, 4, 3, day + " 16:00:00", "NAO", 1, 4],
+		[105, 11, 4, 0, day + " 16:30:00", "NAO", 1, 5],
+		[106, 11, 4, 2, day + " 11:00:00", "SIM", 1, 6],
+		[107, 11, 4, 2, day + " 11:00:00", "NAO", 1, 7],
+		[108, 11, 4, 2, day + " 12:00:00", "NAO", 1, 8],
+		[109, 11, 4, 2, day + " 13:00:00", "NAO", 1, 9],
+		[110, 11, 4, 2, day + " 14:00:00", "NAO", 1, 10],
+		[111, 11, 4, 2, day + " 15:00:00", "NAO", 1, 11],
+	];
+	// A separate date reproduces the agreed eight versus four workload example.
+	const slots = (first, count, operator, hour) => {
+		for (let i = 0; i < count; i++) {
+			const at = String(hour + Math.floor(i / 2)).padStart(2, "0") + (i % 2 ? ":30:00" : ":00:00");
+			entries.push([first + i, 11, 4, operator, loadDay + " " + at, "NAO", 1, i]);
+		}
+	};
+	slots(201, 8, 3, 13);
+	slots(211, 4, 4, 13);
+	slots(221, 6, 2, 9);
+	for (let i = 0; i < 101; i++) entries.push([300 + i, 10, 4, 6, day + " 10:00:00", "NAO", 1, i]);
+	await admin.query(
+		`INSERT INTO campanhas_clientes
+    (CODIGO,CLIENTE,CAMPANHA,OPERADOR,DT_AGENDAMENTO,CONCLUIDO,AGENDA,ORDEM,FONE1,FIDELIZA)
+    VALUES ?`,
+		[entries.map((row) => [...row, "54900000000", "S"])],
+	);
+}
+
+module.exports = { setup, seed };

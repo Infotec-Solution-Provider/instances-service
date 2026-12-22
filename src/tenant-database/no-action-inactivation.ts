@@ -1,4 +1,5 @@
 import { createHash, createHmac } from "node:crypto";
+import { customerPickerTables, parsePicker, queryCustomers } from "./customer-picker";
 import { TenantDatabaseError } from "./error";
 import type { TenantTransaction } from "./transaction";
 
@@ -11,9 +12,10 @@ const mutationTables = ["clientes", "motivo_desativacao_cliente", receiptTable];
 const maxSchedules = 10_000;
 const pageSize = 25;
 
-type Filters = { customerId?: number; erp?: string; name?: string; from?: string; to?: string };
+type Filters = { customerId?: number; customerIds?: number[]; erp?: string; name?: string; from?: string; to?: string };
 type Actor = { actorId: number; sectorId: number | null };
 type Command = Actor & (
+	| { action: "customers"; filters: Filters; picker: ReturnType<typeof parsePicker> }
 	| { action: "search"; filters: Filters; after: number }
 	| { action: "preview"; filters: Filters; customerIds: number[] }
 	| { action: "confirm"; customerIds: number[]; operationId: string; version: string; reason: string }
@@ -79,12 +81,14 @@ function date(value: unknown): string {
 }
 
 function parseFilters(value: unknown): Filters {
-	const body = record(value, ["customerId", "erp", "name", "from", "to"]);
+	const body = record(value, ["customerId", "customerIds", "erp", "name", "from", "to"]);
 	const customerId = body["customerId"] === undefined ? undefined : id(body["customerId"]);
+	const customerIds = body["customerIds"] === undefined ? undefined : ids(body["customerIds"], 1000);
+	if (customerId !== undefined && customerIds) return fail("INVALID");
 	const erp = optionalText(body["erp"], 100), name = optionalText(body["name"], 255);
 	const from = date(body["from"]), to = date(body["to"]);
 	if (from && to && from > to) return fail("INVALID");
-	return { ...(customerId === undefined ? {} : { customerId }), erp, name, from, to };
+	return { ...(customerId === undefined ? {} : { customerId }), ...(customerIds && { customerIds }), erp, name, from, to };
 }
 
 export function parseNoActionCommand(value: unknown): Command {
@@ -92,6 +96,13 @@ export function parseNoActionCommand(value: unknown): Command {
 	if (body["operation"] !== noActionOperation) return fail("INVALID");
 	const base = ["operation", "action", "actorId", "sectorId"];
 	const actor = { actorId: id(body["actorId"]), sectorId: body["sectorId"] === null ? null : id(body["sectorId"]) };
+	if (body["action"] === "customers") {
+		record(body, [...base, "filters", "criteria", "page"]);
+		const filters = parseFilters(body["filters"]);
+		if (filters.customerId || filters.customerIds) return fail("INVALID");
+		const picker = parsePicker({ criteria: body["criteria"], page: body["page"] }, () => fail("INVALID"));
+		return { ...actor, action: "customers", filters, picker };
+	}
 	if (body["action"] === "search") {
 		record(body, [...base, "filters", "after"]);
 		return { ...actor, action: "search", filters: parseFilters(body["filters"]), after: id(body["after"], 0) };
@@ -117,17 +128,18 @@ export function parseNoActionCommand(value: unknown): Command {
 	return { ...actor, action: "preview", customerIds: ids(body["customerIds"]), filters: parseFilters(body["filters"]) };
 }
 
-function ids(value: unknown): number[] {
-	if (!Array.isArray(value) || !value.length || value.length > 100 || new Set(value).size !== value.length)
+function ids(value: unknown, limit = 100): number[] {
+	if (!Array.isArray(value) || !value.length || value.length > limit || new Set(value).size !== value.length)
 		return fail("INVALID");
 	return value.map(item => id(item)).sort((left, right) => left - right);
 }
 
 export function noActionTables(command: Command): string[] {
 	switch (command.action) {
-		case "search": return candidateTables;
+		case "customers": return [...new Set([...candidateTables, ...customerPickerTables(command.picker.filters)])];
+		case "search": return [...candidateTables, "campanhas"];
 		case "receipt": return ["operadores", receiptTable];
-		case "preview": return [...candidateTables, ...activityTables];
+		case "preview": return [...candidateTables, "campanhas", ...activityTables];
 		case "confirm": return [...new Set([...candidateTables, ...activityTables, ...mutationTables])];
 	}
 }
@@ -147,29 +159,32 @@ async function authorize(tx: TenantTransaction, command: Command) {
 	return nunes && command.sectorId !== 3 ? command.sectorId : null;
 }
 
-function candidates(
-	tx: TenantTransaction, sector: number | null, filters: Filters,
-	selection: { customerIds: number[]; latestScheduleIds: number[]; write: boolean } | { after: number },
-) {
+type Selection = { customerIds: number[]; latestScheduleIds: number[]; write: boolean } | { after: number };
+
+// O seletor e a lista aplicam o período ao último atendimento já escolhido.
+function candidateSource(sector: number | null, filters: Filters, selection: Selection) {
 	const params: (number | string)[] = [];
-	const conditions = ["c.ATIVO='SIM'", "r.COD_ACAO IS NULL"];
+	const conditions = ["cli.ATIVO='SIM'", "r.COD_ACAO IS NULL"];
 	const selected = "customerIds" in selection;
-	let latest = "(SELECT MAX(last_cc.CODIGO) FROM campanhas_clientes last_cc WHERE last_cc.CLIENTE=c.CODIGO AND last_cc.CONCLUIDO='SIM')";
+	let latest = "cc.CODIGO=(SELECT MAX(last_cc.CODIGO) FROM campanhas_clientes last_cc WHERE last_cc.CLIENTE=cli.CODIGO AND last_cc.CONCLUIDO='SIM')";
 	if (selected) {
-		if (!selection.latestScheduleIds.length) return Promise.resolve([]);
-		latest = "(cc.CODIGO IN (" + marks(selection.latestScheduleIds) + ") AND cc.CLIENTE=c.CODIGO)";
+		latest = "(cc.CODIGO IN (" + marks(selection.latestScheduleIds) + ") AND cc.CLIENTE=cli.CODIGO)";
 		params.push(...selection.latestScheduleIds);
-		conditions.push("c.CODIGO IN (" + marks(selection.customerIds) + ")");
+		conditions.push("cli.CODIGO IN (" + marks(selection.customerIds) + ")");
 		params.push(...selection.customerIds);
 	} else {
-		conditions.push("c.CODIGO>?");
+		conditions.push("cli.CODIGO>?");
 		params.push(selection.after);
 	}
+	if (filters.customerIds) {
+		conditions.push("cli.CODIGO IN (" + marks(filters.customerIds) + ")");
+		params.push(...filters.customerIds);
+	}
 	for (const [field, compare, value] of [
-		["c.SETOR", "=", sector],
-		["c.CODIGO", "=", filters.customerId],
-		["c.COD_ERP", "=", filters.erp],
-		["c.RAZAO", "LIKE", filters.name && "%" + filters.name.replace(/[!%_]/g, char => "!" + char) + "%"],
+		["cli.SETOR", "=", sector],
+		["cli.CODIGO", "=", filters.customerId],
+		["cli.COD_ERP", "=", filters.erp],
+		["cli.RAZAO", "LIKE", filters.name && "%" + filters.name.replace(/[!%_]/g, char => "!" + char) + "%"],
 		["cc.DT_AGENDAMENTO", ">=", filters.from],
 		["cc.DT_AGENDAMENTO", "<=", filters.to && filters.to + " 23:59:59"],
 	] as const) {
@@ -177,15 +192,36 @@ function candidates(
 		conditions.push(field + " " + compare + " ?" + (compare === "LIKE" ? " ESCAPE '!'" : ""));
 		params.push(value);
 	}
+	return {
+		id: "cli.CODIGO",
+		from: "FROM clientes cli JOIN campanhas_clientes cc ON " + latest +
+			" JOIN resultados r ON r.CODIGO=cc.RESULTADO JOIN operadores op ON op.CODIGO=cc.OPERADOR",
+		clauses: conditions,
+		values: params,
+	};
+}
+
+function candidates(tx: TenantTransaction, sector: number | null, filters: Filters, selection: Selection) {
+	const selected = "customerIds" in selection;
+	if (selected && !selection.latestScheduleIds.length) return Promise.resolve([]);
+	const { from, clauses, values } = candidateSource(sector, filters, selection);
 	return tx.execute<Candidate[]>(
-		"SELECT c.CODIGO AS id, c.RAZAO AS name, CAST(c.COD_ERP AS CHAR) AS erp, c.COD_CAMPANHA AS campaignId, " +
+		"SELECT cli.CODIGO AS id, cli.RAZAO AS name, CAST(cli.COD_ERP AS CHAR) AS erp, cli.COD_CAMPANHA AS campaignId, " +
 		"cc.CODIGO AS scheduleId, cc.OPERADOR AS operatorId, op.NOME AS operatorName, r.CODIGO AS resultId, r.NOME AS resultName, " +
 		"CAST(cc.DT_AGENDAMENTO AS CHAR) AS scheduledAt, CAST(cc.DT_RESULTADO AS CHAR) AS resultAt " +
-		"FROM clientes c JOIN campanhas_clientes cc ON " + (selected ? latest : "cc.CODIGO=" + latest) +
-		" JOIN resultados r ON r.CODIGO=cc.RESULTADO JOIN operadores op ON op.CODIGO=cc.OPERADOR " +
-		"WHERE " + conditions.join(" AND ") + " ORDER BY c.CODIGO" +
-		(selected ? lock(selection.write) : " LIMIT " + (pageSize + 1)), params,
+		from + " WHERE " + clauses.join(" AND ") + " ORDER BY cli.CODIGO" +
+		(selected ? lock(selection.write) : " LIMIT " + (pageSize + 1)), values,
 	);
+}
+
+// Nomes de exibição não participam da versão da prévia nem do bloqueio de gravação.
+async function withCampaignNames<T extends Candidate>(tx: TenantTransaction, items: T[]) {
+	const ids = [...new Set(items.flatMap(item => item.campaignId ? [item.campaignId] : []))];
+	const campaigns = ids.length ? await tx.execute<{ id: number; name: string | null }[]>(
+		"SELECT CODIGO AS id, NOME AS name FROM campanhas WHERE CODIGO IN (" + marks(ids) + ")", ids,
+	) : [];
+	const names = new Map(campaigns.map(row => [row.id, row.name]));
+	return items.map(item => ({ ...item, campaignName: item.campaignId ? names.get(item.campaignId) ?? null : null }));
 }
 
 async function writeBlocker(tx: TenantTransaction): Promise<string | null> {
@@ -272,15 +308,17 @@ function receipt(operationId: string, row: ReceiptRow) {
 
 export async function runNoAction(tx: TenantTransaction, command: Command, secret: string) {
 	const sector = await authorize(tx, command);
+	if (command.action === "customers")
+		return queryCustomers(tx, command.picker, candidateSource(sector, command.filters, { after: 0 }));
 	if (command.action === "search") {
 		const rows = await candidates(tx, sector, command.filters, { after: command.after });
-		const items = rows.slice(0, pageSize);
+		const items = await withCampaignNames(tx, rows.slice(0, pageSize));
 		return { items, nextAfter: rows.length > pageSize ? items.at(-1)!.id : null };
 	}
 	if (command.action === "preview") {
 		const review = await snapshot(tx, command, sector, command.customerIds, secret, command.filters, false);
 		const blocker = review.active ? "IN_PROGRESS" : await writeBlocker(tx);
-		return { items: review.items, version: blocker ? null : review.version, blocker };
+		return { items: await withCampaignNames(tx, review.items), version: blocker ? null : review.version, blocker };
 	}
 
 	const write = command.action === "confirm";

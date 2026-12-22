@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { reconcileCoverage } from "../tenant-database/coverage-hooks";
 import { TenantDatabaseError } from "../tenant-database/error";
 import type { TenantTransaction } from "../tenant-database/transaction";
 import {
@@ -359,5 +360,9 @@ export async function runCampaignRepair(
 	}
 	if (fidelityChanges.length)
 		await applyRefidelization(tx, actorId, fidelityChanges, expectOne);
+	await reconcileCoverage(tx, [
+		...changes.flatMap(change => change.scheduleId === null ? [] : [change.scheduleId]),
+		...fidelityChanges.filter(change => change.kind === "reassign").map(change => change.scheduleId),
+	]);
 	return { ...preview, applied: count };
 }

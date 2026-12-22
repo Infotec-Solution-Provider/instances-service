@@ -13,6 +13,7 @@ import { createTenantMysqlPool } from "./mysql-pool";
 import { physicalServer, TenantPoolRegistry } from "./pool-registry";
 import { runTenantTransaction, TenantTransaction } from "./transaction";
 import { scheduleBatchOperation } from "./schedule-batch";
+import { coverageEnabled, coverageOperation, coverageExpiryOperation } from "./coverage-config";
 import { noActionConfirmOperation, noActionOperation } from "./no-action-inactivation";
 import { scheduleCreateOperation } from "./schedule-create";
 import { batchWindowOperation, scheduleWindowOperation, whatsappScheduleOperation } from "./schedule-window";
@@ -90,10 +91,12 @@ export class TenantDatabase {
 			return Promise.reject(
 				new TenantDatabaseError("TENANT_DATABASE_BUSY"),
 			);
+		// Finalization, reservations and operator edits also consult the active coverage.
+		const withCoverage = tables.includes("campanhas_clientes") && coverageEnabled(tenant);
 		const work = this.run(
 			tenant,
 			operation,
-			[...new Set(tables)],
+			[...new Set(withCoverage ? [...tables, "crm_schedule_coverages", "crm_schedule_coverage_items"] : tables)],
 			callback,
 			expectedDestination,
 		);
@@ -159,7 +162,9 @@ export class TenantDatabase {
 				tables,
 				this.config,
 				callback,
-				operation === scheduleBatchOperation ||
+				operation === coverageOperation ||
+					operation === coverageExpiryOperation ||
+					operation === scheduleBatchOperation ||
 					operation === "crm.schedule.temporaryExpire" ||
 					operation.startsWith("crm.catalog-ordering.") ||
 					operation === operationalLogOperation ||
@@ -183,7 +188,8 @@ export class TenantDatabase {
 					operation === whatsappScheduleOperation ||
 					operation === "telephony.schedule.finish.v2" ||
 					operation === "telephony.runtime",
-				operation === "crm.attendance.manual" ||
+				tables.includes("crm_schedule_coverage_items") ||
+					operation === "crm.attendance.manual" ||
 					operation === "crm.administration.transfer" ||
 					operation === administrationActionsOperation ||
 					operation === deactivationOperation ||
