@@ -7,6 +7,67 @@ const { CrmUnitsService } = require("../dist/crm-units/service");
 const fs = require("node:fs");
 const path = require("node:path");
 
+async function checkInactivityWarning(admin, run, names) {
+	for (const name of Object.values(names)) {
+		await admin.query(`USE \`${name}\``);
+		await admin.query("ALTER TABLE operadores ADD NIVEL VARCHAR(10) DEFAULT 'ATIVO'");
+		await admin.query("UPDATE operadores SET NIVEL='ADMIN' WHERE CODIGO IN (1,3)");
+		await admin.query(
+			`CREATE TABLE campanhas_clientes_inativos (
+				CODIGO INT AUTO_INCREMENT PRIMARY KEY, UNIDADE INT NOT NULL, DIAS INT NOT NULL,
+				UNIQUE KEY UNQ_UNIDADE (UNIDADE),
+				CONSTRAINT unit_fk FOREIGN KEY (UNIDADE) REFERENCES unidades(CODIGO)
+			) ENGINE=InnoDB`,
+		);
+	}
+	await admin.query(`USE \`${names.alpha}\``);
+	const read = (tenant = "alpha", actorId = 1) => run(tenant, "inactivity-warning", { id: 1, actorId });
+	const save = (expectedDays, days, actorId = 1) => run("alpha", "set-inactivity-warning", {
+		id: 1, actorId, expectedDays, days,
+	});
+	const before = await run("alpha", "detail", { id: 1 });
+	assert.deepEqual(await read(), { unitId: 1, days: null, canEdit: true });
+	await assert.rejects(read("alpha", 2), { code: "TENANT_ORDERING_FORBIDDEN" });
+	await assert.rejects(save(null, 15, 3), { code: "TENANT_ORDERING_FORBIDDEN" });
+	await assert.rejects(run("alpha", "inactivity-warning", { id: 99, actorId: 1 }),
+		{ code: "TENANT_ORDERING_UNIT_UNAVAILABLE" });
+
+	// Concurrent creates must serialize even when neither request has seen a row.
+	const results = await Promise.allSettled([save(null, 15), save(null, 21)]);
+	assert.equal(results.filter(r => r.status === "fulfilled").length, 1);
+	assert.equal(results.find(r => r.status === "rejected").reason.code, "TENANT_ORDERING_CHANGED");
+	const first = (await read()).days;
+	assert([15, 21].includes(first));
+	assert.equal((await read("beta")).days, null);
+	assert.deepEqual(await save(first, 15), { unitId: 1, days: 15, canEdit: true });
+	const [rows] = await admin.query(
+		`SELECT c.DIAS, u.INATIVOS_RECENTES FROM unidades u
+		 INNER JOIN campanhas_clientes_inativos c ON c.UNIDADE=u.CODIGO WHERE u.CODIGO=1`,
+	);
+	assert.deepEqual(rows, [{ DIAS: 15, INATIVOS_RECENTES: 90 }]);
+	assert.deepEqual(await run("alpha", "detail", { id: 1 }), before);
+	await admin.query("UPDATE campanhas_clientes_inativos SET DIAS=-1 WHERE UNIDADE=1");
+	await assert.rejects(save(15, 20), { code: "TENANT_ORDERING_CHANGED" });
+	assert.equal((await read()).days, -1);
+	assert.equal((await save(-1, 20)).days, 20);
+
+	await admin.query(`CREATE TRIGGER unreviewed BEFORE UPDATE ON campanhas_clientes_inativos
+		FOR EACH ROW SET NEW.DIAS=99`);
+	assert.deepEqual(await read(), { unitId: 1, days: 20, canEdit: false });
+	await assert.rejects(save(20, 30), { code: "TENANT_ORDERING_SCHEMA_UNAVAILABLE" });
+	await admin.query("DROP TRIGGER unreviewed");
+	await admin.query("ALTER TABLE campanhas_clientes_inativos DROP FOREIGN KEY unit_fk");
+	await admin.query("ALTER TABLE campanhas_clientes_inativos DROP INDEX UNQ_UNIDADE");
+	assert.equal((await read()).canEdit, false);
+	await admin.query("INSERT INTO campanhas_clientes_inativos(UNIDADE,DIAS) VALUES(1,19)");
+	await assert.rejects(read(), { code: "TENANT_ORDERING_SCHEMA_UNAVAILABLE" });
+	await admin.query("ALTER TABLE campanhas_clientes_inativos ENGINE=MyISAM");
+	await assert.rejects(save(20, 30), { code: "TENANT_TRANSACTION_REQUIRES_INNODB" });
+	await admin.query("DROP TABLE campanhas_clientes_inativos");
+	await assert.rejects(read(), { code: "TENANT_TRANSACTION_ABORTED" });
+	assert.deepEqual(await run("alpha", "detail", { id: 1 }), before);
+}
+
 // Opt-in only: local disposable schemas, never a tenant registry or environment credentials.
 for (const port of require("./isolated-mysql-ports.cjs")(
 	"CRM_UNITS_MYSQL_PORTS",
@@ -94,6 +155,7 @@ for (const port of require("./isolated-mysql-ports.cjs")(
 						"CREATE TABLE campanhasxoperadores(CODIGO INT PRIMARY KEY DEFAULT 0,CAMPANHA INT,OPERADOR INT) ENGINE=InnoDB",
 					);
 				}
+				await checkInactivityWarning(admin, run, names);
 				await run("alpha", "create", { fields, campaigns: [campaign] });
 				const detail = await run("alpha", "detail", { id: 2 });
 				assert.equal(detail.campaigns.length, 1);

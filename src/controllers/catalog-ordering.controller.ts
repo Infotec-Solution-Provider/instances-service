@@ -65,6 +65,8 @@ export function createCatalogOrderingRouter(
 								"TENANT_ORDERING_FAILED",
 								"UNKNOWN",
 							);
+				if (safe.code === "TENANT_ORDERING_FORBIDDEN")
+					return reject(403, safe.code, safe.outcome);
 				return reject(
 					safe.code === "TENANT_ORDERING_INVALID"
 						? 400
