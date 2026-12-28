@@ -64,7 +64,7 @@ interface QueueConfig {
   hasStatePriority: boolean;
   hasPublicAgendaPause: boolean;
   hasBatchPublic: boolean;
-  hasTemporary: boolean;
+  temporaryTable: ReturnType<typeof temporaryScheduleTable> | null;
   hasCoverage: boolean;
 }
 
@@ -84,7 +84,7 @@ type QueuePass = { stage: DelphiQueueStage; batchPublicFallback?: true };
 function queuePasses(config: QueueConfig): QueuePass[] {
   const passes: QueuePass[] = phases.map(stage => ({ stage }));
   // Delphi q2 takes the second public candidate. A batch can leave a single normal item ready.
-  if (config.hasBatchPublic || config.hasTemporary || config.hasCoverage) passes.push({ stage: "q2", batchPublicFallback: true });
+  if (config.hasBatchPublic || config.temporaryTable || config.hasCoverage) passes.push({ stage: "q2", batchPublicFallback: true });
   return passes;
 }
 const rereadFiles: Partial<Record<DelphiQueueBranch, DelphiQueueFile>> = {
@@ -137,7 +137,7 @@ function stateHours(localTime: string) {
   )`;
 }
 
-const configurationSql = `SELECT DATE_FORMAT(${crmClock}, '%Y-%m-%d %H:%i:%s') AS referenceAt,
+const configurationSql = (table: ReturnType<typeof temporaryScheduleTable>) => `SELECT DATE_FORMAT(${crmClock}, '%Y-%m-%d %H:%i:%s') AS referenceAt,
   settings.ORDERBY, settings.SEQUENCIADEORDENACAO, settings.ORDENACAO_APENAS_CIDADE,
   settings.FUSO_HORARIO, actor.LIGA_REPRESENTANTE, ${geoFields},
   EXISTS (SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE()
@@ -149,7 +149,7 @@ const configurationSql = `SELECT DATE_FORMAT(${crmClock}, '%Y-%m-%d %H:%i:%s') A
   EXISTS (SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()
     AND TABLE_NAME = '${scheduleBatchPublicTable}' AND ENGINE='InnoDB') AS hasBatchPublic,
   EXISTS (SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()
-    AND TABLE_NAME = '${temporaryScheduleTable}') AS hasTemporary
+    AND TABLE_NAME = '${table}') AS hasTemporary
 FROM operadores actor
 LEFT JOIN (SELECT ORDERBY, SEQUENCIADEORDENACAO, ORDENACAO_APENAS_CIDADE, FUSO_HORARIO
   FROM parametros ORDER BY CODIGO LIMIT 1) settings ON 1=1
@@ -187,7 +187,7 @@ function candidateQuery(
     where("cc.CONCLUIDO = 'NAO' AND cc.DT_AGENDAMENTO <= ? AND LENGTH(cc.FONE1) >= 10", config.referenceAt);
     where("COALESCE(cc.OPERADOR_LIGACAO, 0) = 0");
     where(noExclusions);
-    if (config.hasTemporary) where(temporaryQueueEligible("cc"));
+    if (config.temporaryTable) where(temporaryQueueEligible(config.temporaryTable, "cc"));
     const shared = phase === "q0" || phase === "q2";
     if (config.hasCoverage) where(coverageQueueEligible("cc", shared), ...(shared ? [actorId] : []));
     if (shared) {
@@ -201,7 +201,7 @@ function candidateQuery(
         if (config.hasCoverage) candidates.push(coveragePublicCandidate);
         if (config.hasBatchPublic) candidates.push(`EXISTS (SELECT 1 FROM ${scheduleBatchPublicTable} bi
           WHERE bi.schedule_id=cc.CODIGO AND bi.customer_id=cc.CLIENTE)`);
-        if (config.hasTemporary) candidates.push(`EXISTS (SELECT 1 FROM ${temporaryScheduleTable} t
+        if (config.temporaryTable) candidates.push(`EXISTS (SELECT 1 FROM ${config.temporaryTable} t
           WHERE t.schedule_id=cc.CODIGO AND t.status='active' AND t.expires_on>=DATE(${crmClock}))`);
         where(`(${candidates.join(" OR ")})`);
       }
@@ -237,7 +237,8 @@ async function readQueueConfig(
   actorId: number,
   statements: QueueSqlStatement[],
 ): Promise<QueueConfig | null> {
-  const [row] = await executeQueueStatement<Record<string, unknown>[]>(tx, statements, "ordering", configurationSql, [actorId]);
+  const table = temporaryScheduleTable(tx.tenant);
+  const [row] = await executeQueueStatement<Record<string, unknown>[]>(tx, statements, "ordering", configurationSql(table), [actorId]);
   if (!row) return null;
   const referenceAt = string(row["referenceAt"]);
   if (!referenceAt) return fail("QUEUE_CONFIGURATION_UNAVAILABLE");
@@ -262,7 +263,7 @@ async function readQueueConfig(
     hasStatePriority: Number(row["hasStatePriority"]) === 1,
     hasPublicAgendaPause: Number(row["hasPublicAgendaPause"]) === 1,
     hasBatchPublic: Number(row["hasBatchPublic"]) === 1,
-    hasTemporary: Number(row["hasTemporary"]) === 1,
+    temporaryTable: Number(row["hasTemporary"]) === 1 ? table : null,
     hasCoverage: coverageEnabled(tx.tenant),
   };
 }
@@ -409,7 +410,7 @@ SET current_schedule.CONCLUIDO = 'SIM',
     current_schedule.OPERADOR_LIGACAO = IF(
       LAST_INSERT_ID(chosen.CODIGO + ${nullOperatorOffset} * (chosen.OPERADOR_LIGACAO IS NULL)) > 0,
       ?, current_schedule.OPERADOR_LIGACAO)
-WHERE current_schedule.CONCLUIDO = 'NAO'${config.hasTemporary ? `\n  AND ${temporaryQueueEligible('current_schedule')}` : ""}${coverageCheck}
+WHERE current_schedule.CONCLUIDO = 'NAO'${config.temporaryTable ? `\n  AND ${temporaryQueueEligible(config.temporaryTable, "current_schedule")}` : ""}${coverageCheck}
   AND current_schedule.CLIENTE = chosen.CLIENTE
   AND current_schedule.CAMPANHA = chosen.CAMPANHA
   AND current_schedule.OPERADOR <=> chosen.OPERADOR

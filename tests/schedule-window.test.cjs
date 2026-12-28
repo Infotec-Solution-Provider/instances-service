@@ -194,6 +194,7 @@ function repository(options = {}) {
 			if (sql.includes("information_schema.TRIGGERS")) return [];
 			if (sql.includes("TABLE_NAME='telephony_finish_policy'")) return [];
 			if (sql.includes("information_schema.TABLES") && sql.includes("crm_repurchase_settings")) return [];
+			if (sql.includes("information_schema.TABLES") && args[0] === "homolog_p03_crm_schedule_temporary") return [];
 			if (sql.startsWith("SELECT NIVEL FROM operadores")) return [{ NIVEL: options.role ?? "ATIVO" }];
 			if (sql.startsWith("SELECT OPERADOR,OPERADOR_LIGACAO")) return options.completed
 				? [{ OPERADOR: 0, OPERADOR_LIGACAO: 5, CONCLUIDO: "SIM" }] : options.own ? [{ OPERADOR: 5, CONCLUIDO: "NAO" }] : [];
@@ -277,7 +278,9 @@ test("WhatsApp uses the existing pending row or reuses the concluded campaign on
 	activate(t);
 	const pending = repository();
 	assert.deepEqual(await writeWhatsappSchedule(pending.tx, whatsapp), { scheduleId: 11 });
-	assert.ok(pending.log.at(-1).sql.startsWith("UPDATE campanhas_clientes"));
+	const writes = pending.log.filter(({ sql }) => /^(INSERT|UPDATE)/.test(sql));
+	assert.equal(writes.length, 1);
+	assert.ok(writes[0].sql.startsWith("UPDATE campanhas_clientes"));
 	const completed = repository({ completed: true });
 	await assert.rejects(writeWhatsappSchedule(completed.tx, whatsapp), { code: "TENANT_SCHEDULE_WINDOW_CHANGED" });
 	assert.deepEqual(await writeWhatsappSchedule(completed.tx, { ...whatsapp, expectedCompleted: true }), { scheduleId: 12 });

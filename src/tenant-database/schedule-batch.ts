@@ -7,7 +7,8 @@ import { readScheduleBatchCalendar } from "./schedule-batch-calendar";
 import { civilText, civilTime, minute } from "./schedule-window-rules";
 import { temporaryScheduleTable, temporaryScheduleEnabled, temporaryScheduleDestination,
 	captureTemporarySchedules, closeTemporarySchedule, readTemporaryReviews,
-	scheduleIsBusy, readTemporarySchedules, checkTemporaryWrites, temporaryOpenCalls, readTemporaryOutcomes } from "./schedule-temporary";
+	scheduleIsBusy, readTemporarySchedules, checkTemporaryWrites, temporaryOpenCalls, readTemporaryOutcomes,
+	activeLegacyScheduleIds, temporaryReservationTables } from "./schedule-temporary";
 import { TenantDatabaseError } from "./error";
 import { guardBatch, parseRepurchase, type RepurchaseConfirmation } from "./repurchase";
 import type { TenantTransaction } from "./transaction";
@@ -143,11 +144,11 @@ function validOperation(value: unknown): value is string {
 	return typeof value === "string" && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value);
 }
 
-export function scheduleBatchTables(command: ScheduleBatchCommand) {
+export function scheduleBatchTables(command: ScheduleBatchCommand, tenant: string) {
 	if (command.action === "receipt") return ["operadores", receiptTable];
-	if (command.action === "review") return ["operadores", temporaryScheduleTable, "campanhas_clientes", "clientes"];
+	if (command.action === "review") return ["operadores", temporaryScheduleTable(tenant), "campanhas_clientes", "clientes"];
 	if ("scheduleIds" in command && !("reschedule" in command))
-		return [...calendarTables, receiptTable, scheduleBatchPublicTable, temporaryScheduleTable];
+		return [...calendarTables, receiptTable, scheduleBatchPublicTable, temporaryScheduleTable(tenant)];
 	return [...calendarTables, receiptTable, scheduleBatchPublicTable];
 }
 
@@ -273,36 +274,32 @@ async function review(
 	const reserved = new Set("activeScheduleIds" in input ? input.activeScheduleIds : []);
 	const originals = new Map<number, string>();
 	if (scheduleIds.length) {
-		const hasReservations = await reservationStorageAvailable(tx);
-		if (!regular && (!hasReservations || ("temporary" in input && !await reservationRuntimeEnabled(tx))))
+		const reservations = await temporaryReservationTables(tx);
+		if (!regular && (!reservations.includes(queueStorage(tx.tenant).reservations) ||
+			("temporary" in input && !await reservationRuntimeEnabled(tx))))
 			return fail("UNAVAILABLE");
 		const ids = [...new Set([...schedules.values()].map(row => Number(row["OPERADOR"])).filter(isId))];
 		if (ids.length) for (const row of await tx.execute<Row[]>(
 			`SELECT CODIGO,NOME FROM operadores WHERE CODIGO IN (${marks(ids)})`, ids,
 		)) originals.set(Number(row["CODIGO"]), String(row["NOME"]));
+		const tableName = temporaryScheduleTable(tx.tenant);
 		const [temporary] = regular ? await tx.execute<Row[]>(
 			"SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?",
-			[temporaryScheduleTable],
+			[tableName],
 		) : [];
 		if (temporary && temporary["ENGINE"] !== "InnoDB") return fail("UNAVAILABLE");
 		const rows = !regular || temporary ? await tx.execute<{ schedule_id: number; status: string }[]>(
-			`SELECT schedule_id,status FROM ${temporaryScheduleTable}
+			`SELECT schedule_id,status FROM ${tableName}
 			 WHERE schedule_id IN (${marks(scheduleIds)}) AND status IN ('active','review')${sharedLock}`, scheduleIds) : [];
 		for (const row of rows) validity.set(Number(row.schedule_id), row.status);
-		const claims = hasReservations ? await tx.execute<{ schedule_id: number }[]>(
-			`SELECT schedule_id FROM ${queueStorage(tx.tenant).reservations}
-			 WHERE schedule_id IN (${marks(scheduleIds)})${sharedLock}`, scheduleIds) : [];
-		for (const claim of claims) reserved.add(Number(claim.schedule_id));
-		for (const active of await temporaryOpenCalls(tx, scheduleIds, sharedLock)) reserved.add(active);
-		const [legacy] = await tx.execute<Row[]>(
-			"SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='campanhas_clientes_validade'");
-		if (legacy) {
-			if (legacy["ENGINE"] !== "InnoDB") return fail("UNAVAILABLE");
-			const rows = await tx.execute<{ id: number }[]>(
-				`SELECT codigo_campanhaclientes AS id FROM campanhas_clientes_validade
-				 WHERE codigo_campanhaclientes IN (${marks(scheduleIds)}) AND COALESCE(FLG_PROCESSADO,'N') <> 'S'${sharedLock}`, scheduleIds);
-			for (const row of rows) validity.set(Number(row.id), "legacy");
+		for (const table of reservations) {
+			const claims = await tx.execute<{ schedule_id: number }[]>(
+				`SELECT schedule_id FROM ${table}
+				 WHERE schedule_id IN (${marks(scheduleIds)})${sharedLock}`, scheduleIds);
+			for (const claim of claims) reserved.add(Number(claim.schedule_id));
 		}
+		for (const active of await temporaryOpenCalls(tx, scheduleIds, sharedLock)) reserved.add(active);
+		for (const id of await activeLegacyScheduleIds(tx, scheduleIds, sharedLock)) validity.set(id, "legacy");
 	}
 	const campaigns = campaignIds.length ? await tx.execute<Row[]>(
 		`SELECT ca.CODIGO,ca.NOME,ca.PAUSADA,ca.PAUSAR_AG_PUBLICA FROM campanhas ca
@@ -408,7 +405,7 @@ export async function runScheduleBatch(tx: TenantTransaction, input: ScheduleBat
 	if (input.action === "options") {
 		const [available] = input.includeTemporary && temporaryScheduleDestination(tx.tenant) ? await tx.execute<Row[]>(
 			"SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND ENGINE='InnoDB'",
-			[temporaryScheduleTable]) : [];
+			[temporaryScheduleTable(tx.tenant)]) : [];
 		const temporaryReview = Boolean(available) && await reservationStorageAvailable(tx);
 		return { enabled: creationEnabled, ...(creationEnabled ? { rescheduleAvailable: true } : {}),
 			publicAvailable: await publicAvailable(tx, restricted),
