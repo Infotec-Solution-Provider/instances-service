@@ -7,6 +7,8 @@ export interface OperatorMetrics {
 	crmDay: string;
 	conversationSeconds: number;
 	attempts: number;
+	outgoingCalls: number;
+	outgoingUnansweredCalls: number;
 	pauseSeconds: number;
 	productivePauseSeconds: number;
 	connectedSeconds: number | null;
@@ -16,6 +18,7 @@ export interface OperatorMetrics {
 	productivityPercent: number | null;
 	quotesToClose: number | null;
 	scheduledCustomers: number | null;
+	scheduledAppointments: number | null;
 	overdueSchedules: number | null;
 	expectedSeconds: number | null;
 	expectedSource: "campaign" | "receptive" | null;
@@ -112,6 +115,16 @@ export async function runtimeMetrics(
 				[utcStart, utcEnd, utcStart, utcEnd, actorId, utcEnd, utcStart],
 			)
 		)[0] || {};
+	const outgoing = (
+		await tx.execute<Row[]>(
+			`SELECT COUNT(*) AS outgoingCalls,
+			        SUM(answered_at IS NULL AND ended_at IS NOT NULL AND state IN ('ended','rejected')) AS outgoingUnansweredCalls
+			 FROM telephony_calls
+			 WHERE operator_id=? AND prepared_at<? AND direction='outgoing'
+			   AND sent_at>=? AND sent_at<?`,
+			[actorId, utcEnd, utcStart, utcEnd],
+		)
+	)[0] || {};
 	const pauses =
 		(
 			await tx.execute<Row[]>(
@@ -124,6 +137,8 @@ export async function runtimeMetrics(
 		crmDay: String(clock["crmDay"]),
 		conversationSeconds: number(calls["conversationSeconds"]),
 		attempts: number(calls["attempts"]),
+		outgoingCalls: number(outgoing["outgoingCalls"]),
+		outgoingUnansweredCalls: number(outgoing["outgoingUnansweredCalls"]),
 		pauseSeconds: number(pauses["pauseSeconds"]),
 		productivePauseSeconds: number(pauses["productivePauseSeconds"]),
 		incompleteCalls: number(calls["incompleteCalls"]),
@@ -134,6 +149,7 @@ export async function runtimeMetrics(
 		productivityPercent: null,
 		quotesToClose: null,
 		scheduledCustomers: null,
+		scheduledAppointments: null,
 		overdueSchedules: null,
 		expectedSeconds: null,
 		expectedSource: null,
@@ -212,11 +228,17 @@ export async function runtimeMetrics(
 		const row =
 			(
 				await tx.execute<Row[]>(
-					"SELECT COUNT(DISTINCT cc.CLIENTE) AS scheduledCustomers,COALESCE(SUM(IF(cc.DT_AGENDAMENTO<@inpulse_crm_transfer_at,1,0)),0) AS overdueSchedules FROM campanhas_clientes cc INNER JOIN clientes c ON c.CODIGO=cc.CLIENTE WHERE cc.OPERADOR=? AND cc.CONCLUIDO='NAO' AND c.ATIVO='SIM' AND cc.DT_AGENDAMENTO>'1000-01-01'",
+					`SELECT COUNT(DISTINCT cc.CLIENTE) AS scheduledCustomers,
+					        COUNT(*) AS scheduledAppointments,
+					        COALESCE(SUM(cc.DT_AGENDAMENTO<@inpulse_crm_transfer_at),0) AS overdueSchedules
+					 FROM campanhas_clientes cc INNER JOIN clientes c ON c.CODIGO=cc.CLIENTE
+					 WHERE cc.OPERADOR=? AND cc.CONCLUIDO='NAO' AND c.ATIVO='SIM'
+					   AND cc.DT_AGENDAMENTO>'1000-01-01'`,
 					[actorId],
 				)
 			)[0] || {};
 		result.scheduledCustomers = number(row["scheduledCustomers"]);
+		result.scheduledAppointments = number(row["scheduledAppointments"]);
 		result.overdueSchedules = number(row["overdueSchedules"]);
 	}
 	const outcomeReady =
@@ -322,6 +344,7 @@ export async function runtimeMetrics(
 		"productivityPercent",
 		"quotesToClose",
 		"scheduledCustomers",
+		"scheduledAppointments",
 		"overdueSchedules",
 		"expectedSeconds",
 		"minimumConversationSeconds",

@@ -13,15 +13,25 @@ test('metrics use CRM civil day converted to UTC and preserve unavailable option
     queries.push({sql,params});
     if(sql.includes('AS crmOffset'))return [{now:'2026-11-14T01:00:00Z',crmDay:'2026-11-13',crmOffset:-10800}];
     if(sql.includes('information_schema.COLUMNS'))return [];
+    if(sql.includes('AS outgoingCalls'))return [{outgoingCalls:3,outgoingUnansweredCalls:1}];
     if(sql.includes('FROM telephony_calls'))return [{conversationSeconds:8,attempts:2,incompleteCalls:1}];
     if(sql.includes('FROM telephony_pause_segments'))return [{pauseSeconds:4,productivePauseSeconds:3}];
     throw Error('unexpected query '+sql);
   }};
   const result=await runtimeMetrics(tx,7);
   assert.equal(result.crmDay,'2026-11-13');assert.equal(result.conversationSeconds,8);
+  assert.equal(result.attempts,2);
+  assert.equal(result.outgoingCalls,3);
+  assert.equal(result.outgoingUnansweredCalls,1);
+  assert.equal(result.scheduledAppointments,null);
+  assert.equal(result.availability.scheduledAppointments,false);
   assert.equal(result.connectedSeconds,null);assert.equal(result.contacts,null);assert.equal(result.closedOrders,null);assert.equal(result.productivityPercent,null);
   assert.equal(result.availability.connectedSeconds,false);
   assert.deepEqual(queries.find(q=>q.sql.includes('FROM telephony_calls')).params,['2026-11-13 03:00:00','2026-11-14 03:00:00','2026-11-13 03:00:00','2026-11-14 03:00:00',7,'2026-11-14 03:00:00','2026-11-13 03:00:00']);
+  assert.deepEqual(
+    queries.find(q => q.sql.includes('AS outgoingCalls')).params,
+    [7,'2026-11-14 03:00:00','2026-11-13 03:00:00','2026-11-14 03:00:00'],
+  );
   assert.ok(queries.every(q=>!q.sql.includes('UTC_DATE()')));
   assert.ok(queries.find(q=>q.sql.includes('FROM telephony_calls')).sql.includes('COALESCE(sent_at,ringing_at,prepared_at)<?'));
 });
