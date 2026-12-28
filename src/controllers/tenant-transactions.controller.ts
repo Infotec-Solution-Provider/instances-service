@@ -797,18 +797,20 @@ export function createTenantTransactionsRouter(
 				const command = parseScheduleBatchCommand(req.body);
 				const temporary = command.action === "review" || ("scheduleIds" in command && !("reschedule" in command));
 				const target = temporaryScheduleDestination(instance);
-				const databaseName = temporary ? target?.database : reviewedHomologCrmDatabase(instance);
+				const databaseName = reviewedHomologCrmDatabase(instance);
+				const expected = temporary || (target && process.env["CRM_LOCAL_QUEUE_TENANTS"] !== undefined)
+					? target : databaseName ? { host: "127.0.0.1", port: 3306, database: databaseName } : undefined;
 				const enabled = temporary ? Boolean(target) && (!("temporary" in command) || temporaryScheduleEnabled(instance)) :
 					scheduleBatchEnabled(instance) || (command.action === "options" && command.includeTemporary === true && Boolean(target));
 				const receiptOnly = command.action === "receipt" && process.env["ADMIN_ENVIRONMENT"] === "homolog";
-				if (!databaseName || (!enabled && !receiptOnly)) {
+				if (!expected || (!enabled && !receiptOnly)) {
 					if (command.action === "options") return res.json({ data: { enabled: false, publicAvailable: false } });
 					return reject(403, "TENANT_SCHEDULE_BATCH_DISABLED");
 				}
 				const data = await database().transaction(
-					instance, scheduleBatchOperation, scheduleBatchTables(command),
+					instance, scheduleBatchOperation, scheduleBatchTables(command, instance),
 					tx => runScheduleBatch(tx, command, key, scheduleBatchEnabled(instance)),
-					{ host: "127.0.0.1", port: 3306, database: databaseName },
+					expected,
 				);
 				return res.json({ data });
 			}

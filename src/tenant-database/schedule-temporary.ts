@@ -1,8 +1,14 @@
-import { queueStorage } from "../telephony-runtime/queue-reservation-store";
+import {
+	queueDestination, queueStorage, reservationStorageAvailable, reservationTable,
+} from "../telephony-runtime/queue-reservation-store";
 import { TenantDatabaseError } from "./error";
 import type { TenantTransaction } from "./transaction";
 
-export const temporaryScheduleTable = "crm_schedule_temporary";
+export const temporaryScheduleTenants = ["suprimaxxi", "infotec"] as const;
+export function temporaryScheduleTable(tenant: string) {
+	return queueStorage(tenant).sharedHomolog ? "homolog_p03_crm_schedule_temporary" : "crm_schedule_temporary";
+}
+type TemporaryScheduleTable = ReturnType<typeof temporaryScheduleTable>;
 export const temporaryExpiryBatchSize = 8;
 export const temporaryExpiryOperation = "crm.schedule.temporaryExpire";
 
@@ -14,9 +20,11 @@ type Snapshot = {
 const numberOrNull = (value: unknown) => value == null ? null : Number(value);
 
 export function temporaryScheduleDestination(tenant: string) {
-	if (process.env["ADMIN_ENVIRONMENT"] === "homolog" && tenant === "suprimaxxi")
-		return { host: "127.0.0.1", port: 3306, database: "homolog-crm-suprimaxxi" };
-	return undefined;
+	if (process.env["ADMIN_ENVIRONMENT"] !== "homolog" || (tenant !== "suprimaxxi" && tenant !== "infotec"))
+		return undefined;
+	if (tenant === "infotec" || process.env["CRM_LOCAL_QUEUE_TENANTS"] !== undefined)
+		return queueDestination(tenant);
+	return { host: "127.0.0.1", port: 3306, database: "homolog-crm-suprimaxxi" };
 }
 
 export function temporaryScheduleEnabled(tenant: string) {
@@ -53,7 +61,7 @@ export async function checkTemporaryWrites(tx: TenantTransaction) {
 	const [trigger] = await tx.execute<Row[]>(
 		`SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE()
 		 AND ((EVENT_OBJECT_TABLE='campanhas_clientes' AND EVENT_MANIPULATION='UPDATE')
-		 OR EVENT_OBJECT_TABLE=?) LIMIT 1`, [temporaryScheduleTable],
+	 OR EVENT_OBJECT_TABLE=?) LIMIT 1`, [temporaryScheduleTable(tx.tenant)],
 	);
 	if (trigger) throw new TenantDatabaseError("TENANT_SCHEDULE_BATCH_UNAVAILABLE");
 }
@@ -70,7 +78,7 @@ export async function captureTemporarySchedules(
 		return [schedule["CODIGO"], operationId, actorId, expiresOn, expiresOn, JSON.stringify(original), JSON.stringify(applied)];
 	});
 	await tx.execute(
-		`INSERT INTO ${temporaryScheduleTable}
+		`INSERT INTO ${temporaryScheduleTable(tx.tenant)}
 		 (schedule_id,operation_id,actor_id,expires_on,next_check_at,original_state,applied_state,created_at,status)
 		 VALUES ${targets.map(() => "(?,?,?,?,DATE_ADD(?, INTERVAL 1 DAY),?,?,@inpulse_crm_utc_at,'active')").join(",")}`,
 		values,
@@ -79,7 +87,7 @@ export async function captureTemporarySchedules(
 
 export async function closeTemporarySchedule(tx: TenantTransaction, scheduleId: number, actorId: number) {
 	const result = await tx.execute<{ affectedRows: number }>(
-		`UPDATE ${temporaryScheduleTable} SET status='resolved',resolved_by=?,processed_at=@inpulse_crm_utc_at
+		`UPDATE ${temporaryScheduleTable(tx.tenant)} SET status='resolved',resolved_by=?,processed_at=@inpulse_crm_utc_at
 		 WHERE schedule_id=? AND status='review'`, [actorId, scheduleId],
 	);
 	if (result.affectedRows !== 1) throw new TenantDatabaseError("TENANT_SCHEDULE_BATCH_CHANGED");
@@ -88,7 +96,7 @@ export async function closeTemporarySchedule(tx: TenantTransaction, scheduleId: 
 export async function readTemporaryReviews(tx: TenantTransaction, after: number) {
 	const rows = await tx.execute<{ scheduleId: number; customerName: string; reason: string }[]>(
 		`SELECT t.schedule_id AS scheduleId,c.RAZAO AS customerName,t.reason
-		 FROM ${temporaryScheduleTable} t JOIN campanhas_clientes cc ON cc.CODIGO=t.schedule_id
+	 FROM ${temporaryScheduleTable(tx.tenant)} t JOIN campanhas_clientes cc ON cc.CODIGO=t.schedule_id
 		 JOIN clientes c ON c.CODIGO=cc.CLIENTE
 		 WHERE t.status='review' AND t.schedule_id>? ORDER BY t.schedule_id LIMIT 51`, [after],
 	);
@@ -99,27 +107,29 @@ export async function recordTemporaryScheduleChange(
 	tx: TenantTransaction, ids: number[], result: "closed" | "changed",
 ) {
 	if (!ids.length || !temporaryScheduleDestination(tx.tenant)) return;
+	const tableName = temporaryScheduleTable(tx.tenant);
 	const [table] = await tx.execute<{ ENGINE: string }[]>(
 		"SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?",
-		[temporaryScheduleTable],
+		[tableName],
 	);
 	if (!table) return;
 	if (table.ENGINE !== "InnoDB") throw new TenantDatabaseError("TENANT_TRANSACTION_REQUIRES_INNODB");
 	await tx.execute(
-		`UPDATE ${temporaryScheduleTable} SET status=?,reason=?,processed_at=UTC_TIMESTAMP()
+		`UPDATE ${tableName} SET status=?,reason=?,processed_at=UTC_TIMESTAMP()
 		 WHERE schedule_id IN (${ids.map(() => "?").join(",")}) AND status IN ('active','review')`,
 		[result, result === "closed" ? "SCHEDULE_CLOSED" : "SCHEDULE_CHANGED", ...ids],
 	);
 }
 
 export async function readTemporaryOutcomes(tx: TenantTransaction, operationId: string) {
+	const tableName = temporaryScheduleTable(tx.tenant);
 	const [table] = await tx.execute<Row[]>(
-		"SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?", [temporaryScheduleTable],
+		"SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?", [tableName],
 	);
 	if (!table) return [];
 	return tx.execute<{ scheduleId: number; status: string; reason: string | null; expiresOn: string }[]>(
 		`SELECT schedule_id AS scheduleId,status,reason,CAST(expires_on AS CHAR) AS expiresOn
-		 FROM ${temporaryScheduleTable} WHERE operation_id=? ORDER BY schedule_id`, [operationId],
+	 FROM ${tableName} WHERE operation_id=? ORDER BY schedule_id`, [operationId],
 	);
 }
 
@@ -136,21 +146,56 @@ export async function temporaryOpenCalls(tx: TenantTransaction, ids: number[], l
 	return rows.map(row => Number(row.id));
 }
 
+export async function temporaryReservationTables(tx: TenantTransaction) {
+	const storage = queueStorage(tx.tenant);
+	if (!storage.sharedHomolog)
+		return await reservationStorageAvailable(tx) ? [storage.reservations] : [];
+
+	// The schedule rows are shared with consumers that use the regular queue.
+	const names = [storage.reservations, reservationTable];
+	const tables = await tx.execute<{ name: string; engine: string }[]>(
+		`SELECT TABLE_NAME AS name, ENGINE AS engine FROM information_schema.TABLES
+		 WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN (?,?)`, names,
+	);
+	if (tables.some(table => table.engine !== "InnoDB"))
+		throw new TenantDatabaseError("TENANT_TRANSACTION_REQUIRES_INNODB");
+	return names.filter(name => tables.some(table => table.name === name));
+}
+
+export async function activeLegacyScheduleIds(tx: TenantTransaction, ids: number[], lock: string) {
+	const [table] = await tx.execute<{ ENGINE: string }[]>(
+		`SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE()
+		 AND TABLE_NAME='campanhas_clientes_validade'`,
+	);
+	if (!table) return [];
+	if (table.ENGINE !== "InnoDB") throw new TenantDatabaseError("TENANT_SCHEDULE_BATCH_UNAVAILABLE");
+	const rows = await tx.execute<{ id: number }[]>(
+		`SELECT codigo_campanhaclientes AS id FROM campanhas_clientes_validade
+		 WHERE codigo_campanhaclientes IN (${ids.map(() => "?").join(",")})
+		 AND COALESCE(FLG_PROCESSADO,'N') <> 'S'${lock}`, ids,
+	);
+	return rows.map(row => Number(row.id));
+}
+
 type ExpiryRow = { schedule_id: number; operation_id: string; status: string; original_state: string; applied_state: string };
 
 export async function expireTemporarySchedules(tx: TenantTransaction) {
+	const tableName = temporaryScheduleTable(tx.tenant);
 	const [table] = await tx.execute<Row[]>(
 		"SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND ENGINE='InnoDB'",
-		[temporaryScheduleTable],
+		[tableName],
 	);
 	if (!table) return { scanned: 0, counts: {} };
 	await checkTemporaryWrites(tx);
 	const counts: Record<string, number> = {};
 	const entries = await tx.execute<ExpiryRow[]>(
-		`SELECT schedule_id,operation_id,status,original_state,applied_state FROM ${temporaryScheduleTable}
+		`SELECT schedule_id,operation_id,status,original_state,applied_state FROM ${tableName}
 		 WHERE status IN ('active','review') AND expires_on<DATE(@inpulse_crm_transfer_at)
 		 AND next_check_at<=@inpulse_crm_transfer_at ORDER BY next_check_at,schedule_id LIMIT ${temporaryExpiryBatchSize}`,
 	);
+	const reservationTables = entries.length ? await temporaryReservationTables(tx) : [];
+	if (entries.length && !reservationTables.includes(queueStorage(tx.tenant).reservations))
+		throw new TenantDatabaseError("TENANT_SCHEDULE_BATCH_UNAVAILABLE");
 	for (const entry of entries) {
 		const id = Number(entry.schedule_id);
 		const original = JSON.parse(entry.original_state) as Snapshot;
@@ -164,27 +209,35 @@ export async function expireTemporarySchedules(tx: TenantTransaction) {
 		);
 		const schedule = (await readTemporarySchedules(tx, [id], " FOR UPDATE")).get(id);
 		const [current] = await tx.execute<{ status: string }[]>(
-			`SELECT status FROM ${temporaryScheduleTable} WHERE schedule_id=? AND operation_id=?
+			`SELECT status FROM ${tableName} WHERE schedule_id=? AND operation_id=?
 			 AND next_check_at<=@inpulse_crm_transfer_at FOR UPDATE`, [id, entry.operation_id],
 		);
 		if (!current || current.status !== entry.status) continue;
-		const [claim] = await tx.execute<Row[]>(
-			`SELECT schedule_id FROM ${queueStorage(tx.tenant).reservations} WHERE schedule_id=? LOCK IN SHARE MODE`, [id],
-		);
+		let reserved = false;
+		for (const reservation of reservationTables) {
+			const [claim] = await tx.execute<Row[]>(
+				`SELECT schedule_id FROM ${reservation} WHERE schedule_id=? LOCK IN SHARE MODE`, [id],
+			);
+			if (claim) {
+				reserved = true;
+				break;
+			}
+		}
 		let status: string = entry.status;
 		let reason: string | null = null;
-		if (claim || (await temporaryOpenCalls(tx, [id], " LOCK IN SHARE MODE")).length || (schedule?.["CONCLUIDO"] === "NAO" && scheduleIsBusy(schedule))) {
+		if (reserved || (await temporaryOpenCalls(tx, [id], " LOCK IN SHARE MODE")).length || (schedule?.["CONCLUIDO"] === "NAO" && scheduleIsBusy(schedule))) {
 			reason = "IN_PROGRESS";
 		} else if (!schedule || schedule["CONCLUIDO"] !== "NAO") {
 			status = "closed";
 			reason = "SCHEDULE_CLOSED";
-		} else if (JSON.stringify(snapshot(schedule)) !== JSON.stringify(applied)) {
+		} else if (JSON.stringify(snapshot(schedule)) !== JSON.stringify(applied) ||
+			(await activeLegacyScheduleIds(tx, [id], " LOCK IN SHARE MODE")).length) {
 			status = "changed";
 			reason = "SCHEDULE_CHANGED";
 		} else if (entry.status === "review") {
 			// A previously blocked destination is now owned by the administrator's review.
 			await tx.execute(
-				`UPDATE ${temporaryScheduleTable} SET next_check_at=DATE_ADD(@inpulse_crm_transfer_at,INTERVAL 10 MINUTE)
+				`UPDATE ${tableName} SET next_check_at=DATE_ADD(@inpulse_crm_transfer_at,INTERVAL 10 MINUTE)
 				 WHERE schedule_id=? AND operation_id=?`, [id, entry.operation_id],
 			);
 			continue;
@@ -210,7 +263,7 @@ export async function expireTemporarySchedules(tx: TenantTransaction) {
 			}
 		}
 		await tx.execute(
-			`UPDATE ${temporaryScheduleTable} SET status=?,reason=?,processed_at=@inpulse_crm_utc_at,
+			`UPDATE ${tableName} SET status=?,reason=?,processed_at=@inpulse_crm_utc_at,
 			 next_check_at=DATE_ADD(@inpulse_crm_transfer_at,INTERVAL ? MINUTE)
 			 WHERE schedule_id=? AND operation_id=?`,
 			[status, reason, status === "active" ? 1 : 10, id, entry.operation_id],
@@ -221,19 +274,20 @@ export async function expireTemporarySchedules(tx: TenantTransaction) {
 	return { scanned: entries.length, counts };
 }
 
-export function temporaryQueueEligible(alias: "cc" | "current_schedule") {
-	return `NOT EXISTS (SELECT 1 FROM ${temporaryScheduleTable} expired
+export function temporaryQueueEligible(table: TemporaryScheduleTable, alias: "cc" | "current_schedule") {
+	return `NOT EXISTS (SELECT 1 FROM ${table} expired
 	 WHERE expired.schedule_id=${alias}.CODIGO AND (expired.status='review' OR
 	  (expired.status='active' AND expired.expires_on<DATE(COALESCE(@inpulse_crm_transfer_at,NOW())))))`;
 }
 
 export async function temporaryScheduleBlocked(tx: TenantTransaction, id: number) {
+	const tableName = temporaryScheduleTable(tx.tenant);
 	const [table] = await tx.execute<Row[]>(
-		"SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?", [temporaryScheduleTable],
+		"SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?", [tableName],
 	);
 	if (!table) return false;
 	const [row] = await tx.execute<Row[]>(
-		`SELECT 1 FROM ${temporaryScheduleTable} WHERE schedule_id=? AND (status='review' OR
+		`SELECT 1 FROM ${tableName} WHERE schedule_id=? AND (status='review' OR
 		  (status='active' AND expires_on<DATE(@inpulse_crm_transfer_at))) LIMIT 1 LOCK IN SHARE MODE`, [id],
 	);
 	return Boolean(row);

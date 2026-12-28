@@ -203,15 +203,16 @@ export async function busySchedules(tx: Tx, ids: number[], writing: boolean, act
 }
 
 export async function otherValidity(tx: Tx, ids: number[], writing: boolean) {
+	const temporary = temporaryScheduleTable(tx.tenant);
 	const tables = await tx.execute<{ name: string; engine: string }[]>(
 		"SELECT TABLE_NAME AS name,ENGINE AS engine FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN (?,?)",
-		[temporaryScheduleTable, "campanhas_clientes_validade"],
+		[temporary, "campanhas_clientes_validade"],
 	);
 	const result = new Set<number>();
 	for (const table of tables) {
 		if (table.engine !== "InnoDB") return fail("UNAVAILABLE");
 		const [field, filter] =
-			table.name === temporaryScheduleTable
+			table.name === temporary
 				? ["schedule_id", "status IN ('active','review')"]
 				: ["codigo_campanhaclientes", "COALESCE(FLG_PROCESSADO,'N')<>'S'"];
 		const rows = await tx.execute<{ id: number }[]>(

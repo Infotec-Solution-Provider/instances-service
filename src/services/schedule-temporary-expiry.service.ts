@@ -1,13 +1,11 @@
 import { Logger } from "@in.pulse-crm/utils";
 import { getTenantDatabase } from "./tenant-database.service";
 import {
-	expireTemporarySchedules, temporaryExpiryBatchSize, temporaryExpiryOperation, temporaryScheduleDestination,
+	expireTemporarySchedules, temporaryExpiryBatchSize, temporaryExpiryOperation,
+	temporaryScheduleDestination, temporaryScheduleTenants,
 } from "../tenant-database/schedule-temporary";
 
-export function startTemporaryScheduleExpiry() {
-	const tenant = "suprimaxxi";
-	const target = temporaryScheduleDestination(tenant);
-	if (!target) return;
+function startForTenant(tenant: string, target: NonNullable<ReturnType<typeof temporaryScheduleDestination>>) {
 	const tick = async () => {
 		try {
 			for (let batch = 0; batch < 8; batch++) {
@@ -18,10 +16,18 @@ export function startTemporaryScheduleExpiry() {
 				if (scanned < temporaryExpiryBatchSize) break;
 			}
 		} catch (error) {
-			Logger.error("Falha ao processar validades de agendamento", error instanceof Error ? error : undefined);
+			Logger.error(`Falha ao processar validades de agendamento: ${tenant}`, error instanceof Error ? error : undefined);
 		} finally {
 			setTimeout(() => void tick(), 60_000).unref();
 		}
 	};
 	void tick();
+}
+
+export function startTemporaryScheduleExpiry() {
+	for (const tenant of temporaryScheduleTenants) {
+		const target = temporaryScheduleDestination(tenant);
+		// Existing validities must finish even when new temporary rescheduling is disabled.
+		if (target) startForTenant(tenant, target);
+	}
 }

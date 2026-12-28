@@ -103,7 +103,7 @@ for (const port of isolatedMysqlPorts("SCHEDULE_BATCH_MYSQL_PORTS", [14355, 1438
       const selection = { scheduledAt, destination: { kind: "current" } };
       const send = (payload, auth = pilot) => {
         const input = parseScheduleBatchCommand({ ...auth, ...payload });
-        return db.transaction("nunes", scheduleBatchOperation, scheduleBatchTables(input), tx => runScheduleBatch(tx, input, secret));
+        return db.transaction("nunes", scheduleBatchOperation, scheduleBatchTables(input, "nunes"), tx => runScheduleBatch(tx, input, secret));
       };
       const preview = (customerIds, changes = {}, auth = pilot) =>
         send({ ...selection, action: "preview", customerIds, ...changes }, auth);
@@ -338,7 +338,9 @@ for (const port of isolatedMysqlPorts("SCHEDULE_BATCH_MYSQL_PORTS", [14355, 1438
   });
 }
 
-const { expireTemporarySchedules, temporaryExpiryOperation } = require("../dist/tenant-database/schedule-temporary");
+const {
+  expireTemporarySchedules, temporaryExpiryOperation, temporaryScheduleDestination, temporaryScheduleEnabled,
+} = require("../dist/tenant-database/schedule-temporary");
 const temporaryMigration = fs.readFileSync(path.join(__dirname, "../docs/sql/20261216-crm-schedule-temporary.sql"), "utf8");
 
 test("temporary batch rejects expiry before the scheduled day and invalid priority", () => {
@@ -351,6 +353,122 @@ test("temporary batch rejects expiry before the scheduled day and invalid priori
   }
 });
 
+function setTemporaryTestEnvironment(t, values) {
+  const before = Object.fromEntries(Object.keys(values).map(key => [key, process.env[key]]));
+  const apply = env => {
+    for (const [key, value] of Object.entries(env)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  };
+  apply(values);
+  t.after(() => apply(before));
+}
+
+test("temporary batch pins the Infotec target and requires activation only for new changes", t => {
+  setTemporaryTestEnvironment(t, {
+    ADMIN_ENVIRONMENT: "homolog",
+    CRM_LOCAL_QUEUE_TENANTS: undefined,
+    SCHEDULE_TEMPORARY_ENABLED_INSTANCES: "suprimaxxi",
+  });
+  assert.deepEqual(temporaryScheduleDestination("infotec"), {
+    host: "127.0.0.1", port: 3306, database: "crm-sgr-infotec-prod",
+  });
+  assert.equal(temporaryScheduleEnabled("infotec"), false);
+  assert.equal(temporaryScheduleEnabled("suprimaxxi"), true);
+  assert.equal(temporaryScheduleDestination("odim"), undefined);
+  process.env.SCHEDULE_TEMPORARY_ENABLED_INSTANCES = "suprimaxxi,infotec";
+  assert.equal(temporaryScheduleEnabled("infotec"), true);
+  process.env.ADMIN_ENVIRONMENT = "production";
+  assert.equal(temporaryScheduleEnabled("infotec"), false);
+  assert.equal(temporaryScheduleDestination("suprimaxxi"), undefined);
+});
+
+for (const port of isolatedMysqlPorts("SCHEDULE_BATCH_MYSQL_PORTS", [14355, 14380])) {
+  test(`MySQL ${port}: Infotec uses its validity table and respects other writers on the shared agenda`, {
+    skip: process.env.RUN_SCHEDULE_BATCH_MYSQL !== "1",
+  }, async t => {
+    setTemporaryTestEnvironment(t, {
+      ADMIN_ENVIRONMENT: "homolog",
+      CRM_LOCAL_QUEUE_TENANTS: undefined,
+      SCHEDULE_TEMPORARY_ENABLED_INSTANCES: "infotec",
+    });
+    const tenant = "infotec";
+    const connection = { host: "127.0.0.1", port, user: "root", password: "" };
+    const database = `schedule_temporary_infotec_${process.pid}_${Date.now()}`;
+    const admin = await mysql.createConnection({ ...connection, multipleStatements: true });
+    const db = new TenantDatabase(async slug => ({ ...connection, database, tenant: slug }),
+      tenantDatabaseConfig({}), createTenantMysqlPool);
+    const signed = payload => {
+      const input = parseScheduleBatchCommand({ ...pilot, sectorId: null, ...payload });
+      return db.transaction(tenant, scheduleBatchOperation, scheduleBatchTables(input, tenant),
+        tx => runScheduleBatch(tx, input, secret));
+    };
+    const clock = at => ({ tenant, execute: (sql, params) =>
+      admin.execute(sql.replaceAll("@inpulse_crm_transfer_at", admin.escape(at)), params).then(([rows]) => rows) });
+    const expiry = at => db.transaction(tenant, temporaryExpiryOperation, ["campanhas_clientes", "campanhas", "operadores"],
+      tx => expireTemporarySchedules({ ...tx, execute: (sql, params) =>
+        tx.execute(sql.replaceAll("@inpulse_crm_transfer_at", admin.escape(at)), params) }));
+    const options = () => signed({ action: "options", includeTemporary: true });
+    try {
+      await admin.query(`CREATE DATABASE ${database}; USE ${database}; ${setup} ${migration} ${temporaryMigration}`);
+      await admin.query(`
+        CREATE TABLE telephony_runtime_policy (id INT PRIMARY KEY, enabled TINYINT) ENGINE=InnoDB;
+        INSERT INTO telephony_runtime_policy VALUES (1,1);
+        CREATE TABLE homolog_p03_telephony_queue_reservations (schedule_id INT PRIMARY KEY) ENGINE=InnoDB;
+        CREATE TABLE telephony_queue_reservations (schedule_id INT PRIMARY KEY) ENGINE=InnoDB;
+        CREATE TABLE campanhas_clientes_validade (
+          codigo_campanhaclientes INT PRIMARY KEY, FLG_PROCESSADO CHAR(1)
+        ) ENGINE=InnoDB;
+        INSERT INTO campanhas_clientes (CODIGO, CLIENTE, CAMPANHA, OPERADOR, DT_AGENDAMENTO, CONCLUIDO, AGENDA, ORDEM, FONE1)
+        VALUES (101,10,4,2,'2020-01-03 11:00:00','NAO',-240,17,'11900000000'),
+               (102,14,4,2,'2020-01-03 14:00:00','NAO',1,8,'11900000000');
+        INSERT INTO telephony_queue_reservations VALUES (101);
+        INSERT INTO homolog_p03_telephony_queue_reservations VALUES (102);
+      `);
+      assert.equal((await options()).temporaryEnabled, undefined);
+      await admin.query("CREATE TABLE homolog_p03_crm_schedule_temporary LIKE crm_schedule_temporary");
+      assert.equal((await options()).temporaryEnabled, true);
+      const [[{ date, tomorrow }]] = await admin.query(`
+        SELECT DATE_FORMAT(DATE_ADD(CURDATE(), INTERVAL 2 DAY),'%Y-%m-%d') AS date,
+               DATE_FORMAT(DATE_ADD(CURDATE(), INTERVAL 3 DAY),'%Y-%m-%d') AS tomorrow
+      `);
+      const selection = { scheduleIds: [101,102], scheduledAt: date + "T10:00:00",
+        destination: { kind: "operator", operatorId: 3 }, temporary: { expiresOn: date, priority: "normal" } };
+      const preview = () => signed({ ...selection, action: "preview" });
+      assert.deepEqual((await preview()).items.map(item => item.reason), ["SCHEDULE_BUSY", "SCHEDULE_BUSY"]);
+      await admin.query("DELETE FROM telephony_queue_reservations; DELETE FROM homolog_p03_telephony_queue_reservations");
+      const ready = await preview();
+      assert.deepEqual(ready.items.map(item => item.reason), [null, null]);
+      await signed({ ...selection, action: "confirm", operationId: ready.operationId, version: ready.version });
+      assert.equal((await admin.query("SELECT COUNT(*) AS n FROM crm_schedule_temporary"))[0][0].n, 0);
+      const during = await selectDelphiQueueCandidate(clock(date + " 11:00:00"), 3);
+      assert.ok([101,102].includes(during.candidate?.row.CODIGO));
+      assert.equal((await selectDelphiQueueCandidate(clock(tomorrow + " 00:01:00"), 3)).candidate, null);
+      await admin.query("INSERT INTO telephony_queue_reservations VALUES (101); INSERT INTO campanhas_clientes_validade VALUES (102,'N')");
+      delete process.env.SCHEDULE_TEMPORARY_ENABLED_INSTANCES;
+      assert.equal((await options()).temporaryEnabled, false);
+      assert.deepEqual((await expiry(tomorrow + " 00:01:00")).counts, { IN_PROGRESS: 1, changed: 1 });
+      await admin.query("DELETE FROM telephony_queue_reservations WHERE schedule_id=101");
+      assert.deepEqual((await expiry(tomorrow + " 00:03:00")).counts, { restored: 1 });
+      const receipt = await signed({ action: "receipt", operationId: ready.operationId });
+      assert.deepEqual(receipt.validity.map(({ scheduleId, status }) => [scheduleId, status]), [[101,"restored"],[102,"changed"]]);
+      const [schedules] = await admin.query(`
+        SELECT CODIGO, OPERADOR, AGENDA, ORDEM, CAST(DT_AGENDAMENTO AS CHAR) AS scheduledAt
+        FROM campanhas_clientes WHERE CODIGO IN (101,102) ORDER BY CODIGO
+      `);
+      assert.deepEqual(schedules, [
+        { CODIGO: 101, OPERADOR: 2, AGENDA: -240, ORDEM: 17, scheduledAt: "2020-01-03 11:00:00" },
+        { CODIGO: 102, OPERADOR: 3, AGENDA: 1, ORDEM: 0, scheduledAt: date + " 10:00:00" },
+      ]);
+    } finally {
+      await db.close();
+      await admin.query(`DROP DATABASE IF EXISTS ${database}`);
+      await admin.end();
+    }
+  });
+}
+
 for (const port of isolatedMysqlPorts("SCHEDULE_BATCH_MYSQL_PORTS", [14355, 14380])) {
   test(`MySQL ${port}: temporary public queue, expiry, restore and review`, {
     skip: process.env.RUN_SCHEDULE_BATCH_MYSQL !== "1",
@@ -362,7 +480,7 @@ for (const port of isolatedMysqlPorts("SCHEDULE_BATCH_MYSQL_PORTS", [14355, 1438
     const tables = ["campanhas_clientes", "campanhas", "operadores"];
     const signed = (payload) => {
       const input = parseScheduleBatchCommand({ ...pilot, sectorId: null, ...payload });
-      return db.transaction("suprimaxxi", scheduleBatchOperation, scheduleBatchTables(input), tx => runScheduleBatch(tx, input, secret));
+      return db.transaction("suprimaxxi", scheduleBatchOperation, scheduleBatchTables(input, "suprimaxxi"), tx => runScheduleBatch(tx, input, secret));
     };
     const clock = at => ({ tenant: "suprimaxxi", execute: (sql, params) => admin.execute(
       sql.replaceAll("@inpulse_crm_transfer_at", admin.escape(at)).replaceAll("@inpulse_crm_utc_at", admin.escape(at)), params,
