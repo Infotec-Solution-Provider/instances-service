@@ -5,12 +5,12 @@ import { inactivityWarning } from "./inactivity-warning";
 
 type Row = Record<string, string | number | null>;
 export const campaignTypes = ["ATIVOS", "INAT_R", "INAT_A", "PROSPE"] as const;
-const unitFields = [
-	"CODIGO",
+const editableUnitFields = [
 	"DESCRICAO",
 	"INATIVOS_RECENTES",
 	"INATIVOS_ANTIGOS",
 ];
+const unitFields = ["CODIGO", ...editableUnitFields];
 const campaignFields = [
 	"CODIGO",
 	"NOME",
@@ -552,9 +552,11 @@ export class CrmUnitsService {
 				}
 				if (command === "patch") {
 					if (!unit) return fail("TENANT_ORDERING_UNIT_UNAVAILABLE");
-					const changes = object(body["changes"], [
-						"DESCRICAO",
-					]) as Row;
+					const changes = object(
+						body["changes"],
+						editableUnitFields,
+					) as Row;
+					if (Object.keys(changes).length === 0) return fail();
 					const expected = object(
 						body["expected"],
 						unitFields,
@@ -564,23 +566,36 @@ export class CrmUnitsService {
 						!same(unit, expected)
 					)
 						return fail("TENANT_ORDERING_CHANGED");
-					const next = text(changes["DESCRICAO"], 50);
+					if (Object.hasOwn(changes, "DESCRICAO"))
+						changes["DESCRICAO"] = text(changes["DESCRICAO"], 50);
+					const next = { ...unit, ...changes };
 					if (
-						next !== unit["DESCRICAO"] &&
-						renameUnitReasons(unit).length
-					)
-						return fail("TENANT_ORDERING_LEGACY_NAME_DEPENDENCY");
-					validate("unidades", { DESCRICAO: next });
-					const duplicates = await tx.execute<Row[]>(
-						"SELECT CODIGO FROM unidades WHERE DESCRICAO=? AND CODIGO<>? LIMIT 1 FOR UPDATE",
-						[next, unitId],
+						Object.hasOwn(changes, "INATIVOS_RECENTES") ||
+						Object.hasOwn(changes, "INATIVOS_ANTIGOS")
+					) {
+						thresholds(next);
+					}
+					validate("unidades", changes);
+					if (next["DESCRICAO"] !== unit["DESCRICAO"]) {
+						if (renameUnitReasons(unit).length)
+							return fail("TENANT_ORDERING_LEGACY_NAME_DEPENDENCY");
+						const duplicates = await tx.execute<Row[]>(
+							"SELECT CODIGO FROM unidades WHERE DESCRICAO=? AND CODIGO<>? LIMIT 1 FOR UPDATE",
+							[next["DESCRICAO"], unitId],
+						);
+						if (duplicates.length) return fail("TENANT_DUPLICATE_KEY");
+					}
+					const updates = Object.entries(changes).filter(
+						([field, value]) => value !== unit[field],
 					);
-					if (duplicates.length) return fail("TENANT_DUPLICATE_KEY");
-					await tx.execute(
-						"UPDATE unidades SET DESCRICAO=? WHERE CODIGO=?",
-						[next, unitId],
+					if (updates.length === 0) return unit;
+					const result = await tx.execute<{ affectedRows: number }>(
+						`UPDATE unidades SET ${updates.map(([field]) => `\`${field}\`=?`).join(",")} WHERE CODIGO=?`,
+						[...updates.map(([, value]) => value), unitId],
 					);
-					return { ...unit, DESCRICAO: next };
+					if (result.affectedRows !== 1)
+						return fail("TENANT_TRANSACTION_AFFECTED_ROWS");
+					return next;
 				}
 				const prepare = (
 					raw: unknown,

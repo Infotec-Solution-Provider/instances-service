@@ -158,21 +158,18 @@ function fixture(
 							);
 							return { affectedRows: 1 };
 						}
-						if (sql.startsWith("UPDATE unidades")) {
-							draft.units.find(
-								(u) => u.CODIGO === params[1],
-							).DESCRICAO = params[0];
-							return { affectedRows: 1 };
-						}
-						if (sql.startsWith("UPDATE campanhas")) {
+						if (/^UPDATE (unidades|campanhas) SET/.test(sql)) {
+							const rows = sql.startsWith("UPDATE unidades")
+								? draft.units
+								: draft.campaigns;
 							const keys = [
 								...sql
 									.slice(0, sql.indexOf("WHERE"))
 									.matchAll(/`([^`]+)`/g),
 							].map((m) => m[1]);
 							Object.assign(
-								draft.campaigns.find(
-									(c) => c.CODIGO === params.at(-1),
+								rows.find(
+									(row) => row.CODIGO === params.at(-1),
 								),
 								Object.fromEntries(
 									keys.map((k, i) => [k, params[i]]),
@@ -352,7 +349,7 @@ test("name compatibility, full CAS and composition gates preserve legacy semanti
 			{ code: "TENANT_ORDERING_COMPOSITION_PENDING" },
 		);
 });
-test("legacy quartet can resume after explicit pause and unit rename does not rebuild campaigns", async () => {
+test("legacy quartet can resume and its periods remain editable without renaming campaigns", async () => {
 	const f = fixture();
 	await run(f, "create", {
 		fields,
@@ -379,7 +376,57 @@ test("legacy quartet can resume after explicit pause and unit rename does not re
 		{ code: "TENANT_ORDERING_LEGACY_NAME_DEPENDENCY" },
 	);
 	assert.deepEqual(f.state.campaigns, before);
-	assert.equal(f.state.units[1].INATIVOS_RECENTES, 30);
+	const changes = { INATIVOS_RECENTES: 45, INATIVOS_ANTIGOS: 120 };
+	assert.deepEqual(
+		await run(f, "patch", { id: 2, changes, expected: fields }),
+		{ ...fields, ...changes },
+	);
+	assert.deepEqual(f.state.units, [unit, { ...fields, ...changes }]);
+	assert.deepEqual(f.state.campaigns, before);
+	await assert.rejects(
+		run(f, "patch", {
+			id: 2,
+			changes: { INATIVOS_ANTIGOS: 200 },
+			expected: fields,
+		}),
+		{ code: "TENANT_ORDERING_CHANGED" },
+	);
+});
+
+test("unit period updates validate the final pair and leave legacy name edits compatible", async () => {
+	const f = fixture();
+	for (const changes of [
+		{},
+		{ CODIGO: 3 },
+		{ INATIVOS_RECENTES: 0 },
+		{ INATIVOS_RECENTES: 90.5 },
+		{ INATIVOS_RECENTES: "90" },
+		{ INATIVOS_RECENTES: 180 },
+		{ INATIVOS_ANTIGOS: 2147483648 },
+		{ INATIVOS_ANTIGOS: null },
+	]) {
+		await assert.rejects(
+			run(f, "patch", { id: 1, changes, expected: unit }),
+			{ code: "TENANT_ORDERING_INVALID" },
+		);
+	}
+	assert.deepEqual(f.state.units, [unit]);
+	assert.ok(f.calls.every(({ sql }) => !sql.startsWith("UPDATE")));
+
+	const legacy = { ...unit, INATIVOS_RECENTES: null };
+	f.state.units[0] = legacy;
+	const renamed = await run(f, "patch", {
+		id: 1,
+		changes: { DESCRICAO: " Nova matriz " },
+		expected: legacy,
+	});
+	assert.deepEqual(renamed, { ...legacy, DESCRICAO: "Nova matriz" });
+	const updated = await run(f, "patch", {
+		id: 1,
+		changes: { INATIVOS_RECENTES: 60 },
+		expected: renamed,
+	});
+	assert.deepEqual(updated, { ...renamed, INATIVOS_RECENTES: 60 });
 });
 
 test("automatic IDs serialize concurrent short unit creation and never require a browser counter", async () => {

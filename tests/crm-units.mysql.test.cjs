@@ -262,10 +262,21 @@ for (const port of require("./isolated-mysql-ports.cjs")(
 					}),
 					{ code: "TENANT_ORDERING_LEGACY_NAME_DEPENDENCY" },
 				);
-				assert.equal(
-					(await run("alpha", "detail", { id: 2 })).campaigns.length,
-					2,
+				const beforePeriods = await run("alpha", "detail", { id: 2 });
+				assert.equal(beforePeriods.campaigns.length, 2);
+				const changes = { INATIVOS_RECENTES: 45, INATIVOS_ANTIGOS: 120 };
+				assert.deepEqual(
+					await run("alpha", "patch", {
+						id: 2,
+						changes,
+						expected: fields,
+					}),
+					{ ...fields, ...changes },
 				);
+				const afterPeriods = await run("alpha", "detail", { id: 2 });
+				assert.equal(afterPeriods.data.INATIVOS_RECENTES, 45);
+				assert.equal(afterPeriods.data.INATIVOS_ANTIGOS, 120);
+				assert.deepEqual(afterPeriods.campaigns, beforePeriods.campaigns);
 				const shortUnits = await Promise.all(
 					["Manual A", "Manual B"].map((DESCRICAO) =>
 						run("alpha", "create", {
