@@ -12,6 +12,7 @@ export interface TenantDatabaseConfig {
 	idleMs: number;
 	maxStatements: number;
 	maxParameterBytes: number;
+	emailTemplateParameterBytes: number;
 }
 
 export function tenantDatabaseConfig(
@@ -38,5 +39,6 @@ export function tenantDatabaseConfig(
 		idleMs: number("IDLE_MS", 60000, 3600000),
 		maxStatements: number("MAX_STATEMENTS", 100, 1000),
 		maxParameterBytes: number("MAX_PARAMETER_BYTES", 1048576, 16777216),
+		emailTemplateParameterBytes: number("EMAIL_TEMPLATE_PARAMETER_BYTES", 8388608, 8388608),
 	};
 }
