@@ -22,6 +22,7 @@ import { erpPurchasesOperation } from "./erp-purchases-import";
 import { administrationActionsOperation } from "./administration-actions";
 import { operatorFiltersOperation } from "./operator-filters";
 import { operatorEmailProfileOperation } from "./operator-email-profile";
+import { emailTemplateOperation } from "./email-template";
 
 export class TenantDatabase {
 	private readonly admission: TenantAdmission;
@@ -162,7 +163,9 @@ export class TenantDatabase {
 				connection,
 				tenant,
 				tables,
-				this.config,
+				operation === emailTemplateOperation
+					? { ...this.config, maxParameterBytes: this.config.emailTemplateParameterBytes }
+					: this.config,
 				callback,
 				operation === coverageOperation ||
 					operation === "crm.repurchase" ||
@@ -181,6 +184,7 @@ export class TenantDatabase {
 					operation === deactivationOperation ||
 					operation === operatorFiltersOperation ||
 					operation === operatorEmailProfileOperation ||
+					operation === emailTemplateOperation ||
 					operation === noActionOperation ||
 					operation === noActionConfirmOperation ||
 					operation === "crm.customer.write" ||

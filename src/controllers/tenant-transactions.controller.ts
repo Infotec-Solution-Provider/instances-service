@@ -7,6 +7,9 @@ import { operatorFiltersOperation, operatorFiltersTables, parseOperatorFiltersCo
 import {
 	operatorEmailProfileOperation, operatorEmailProfileTables, parseOperatorEmailProfileCommand, writeOperatorEmailProfile,
 } from "../tenant-database/operator-email-profile";
+import {
+	emailTemplateOperation, emailTemplateTables, parseEmailTemplateCommand, writeEmailTemplate,
+} from "../tenant-database/email-template";
 import { createManualAttendance, manualAttendanceTables, parseManualAttendance, readManualAttendance } from "../tenant-database/manual-attendance";
 import { correctScheduleResult, parseResultCorrection, resultCorrectionTables } from "../tenant-database/result-correction";
 import { recordTemporaryScheduleChange, temporaryScheduleDestination, temporaryScheduleEnabled } from "../tenant-database/schedule-temporary";
@@ -712,7 +715,8 @@ export function createTenantTransactionsRouter(
 		if (
 			!body ||
 			Buffer.byteLength(body) >
-				(req.body?.operation === "crm.customer.write" ||
+				(req.body?.operation === emailTemplateOperation ? 8_388_608 :
+				req.body?.operation === "crm.customer.write" ||
 				req.body?.surveyQuestions
 					? 1_048_576
 					: req.body?.operation === deactivationOperation ? 262_144 : 131_072)
@@ -919,6 +923,12 @@ export function createTenantTransactionsRouter(
 				const command = parseOperatorEmailProfileCommand(req.body);
 				const data = await database().transaction(req.params["instance"]!, operatorEmailProfileOperation,
 					operatorEmailProfileTables(command), tx => writeOperatorEmailProfile(tx, command));
+				return res.set("Cache-Control", "no-store").json({ data });
+			}
+			if (req.body?.operation === emailTemplateOperation) {
+				const command = parseEmailTemplateCommand(req.body);
+				const data = await database().transaction(req.params["instance"]!, emailTemplateOperation,
+					emailTemplateTables(command), tx => writeEmailTemplate(tx, command));
 				return res.set("Cache-Control", "no-store").json({ data });
 			}
 			const batch = parseBatch(req.body);
@@ -1383,7 +1393,7 @@ export function createTenantTransactionsRouter(
 					safe.code.endsWith("_INVALID") ? 400 : safe.code.endsWith("_UNAVAILABLE") ? 503 : 409;
 				return reject(status, safe.code, safe.outcome);
 			}
-			if (/^TENANT_OPERATOR_(FILTERS|EMAIL_PROFILE)_/.test(safe.code)) {
+			if (/^TENANT_(OPERATOR_(FILTERS|EMAIL_PROFILE)|EMAIL_TEMPLATE)_/.test(safe.code)) {
 				const status = safe.code.endsWith("_FORBIDDEN") ? 403 : safe.code.endsWith("_NOT_FOUND") ? 404 :
 					safe.code.endsWith("_INVALID") ? 400 : safe.code.endsWith("_UNAVAILABLE") ? 503 : 409;
 				return reject(status, safe.code, safe.outcome);
