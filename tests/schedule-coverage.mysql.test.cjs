@@ -19,6 +19,7 @@ const { expireCoverages } = require("../dist/tenant-database/coverage-return");
 
 const { setup, seed } = require("./schedule-coverage-seed.cjs");
 const { lookupScenarios } = require("./coverage-lookup.cjs");
+const { calendarScenarios } = require("./coverage-calendar.cjs");
 
 for (const port of isolatedMysqlPorts("SCHEDULE_COVERAGE_MYSQL_PORTS", [14355, 14380])) {
 	test(
@@ -483,5 +484,6 @@ async function exerciseCoverage(admin, db) {
 		assert.equal((await schedule(start + 99)).due, "2020-02-07 10:30:00");
 	}
 	await lookupScenarios(admin, send, day, tomorrow);
+	await calendarScenarios(admin, send, day, schedule, confirmation);
 }
 module.exports = { exerciseCoverage };
