@@ -11,6 +11,7 @@ import {
 } from "./coverage-store";
 import { scheduleIsBusy } from "./schedule-temporary";
 import { publicAvailable, readPublicOperators } from "./schedule-batch";
+import { operatorScheduleCountsForDays, operatorScheduleLimits } from "./operator-schedule-limit";
 import { customerOffsetSql } from "./schedule-window";
 import {
 	civilTime,
@@ -72,10 +73,13 @@ const yes = (v: unknown) => v === "SIM" || v === "S";
 const operatorName = (op: Row) => String(op["operatorName"] ?? "").trim() || "Nome indisponível";
 const dayText = (at: number) => civilText(at).slice(0, 10);
 
-async function calendar(ctx: Context, days: string[], operators: Map<number, Row>, writing: boolean) {
+async function calendar(ctx: Context, scheduledDays: string[], operators: Map<number, Row>, writing: boolean) {
 	const now = civilTime(ctx.now),
 		today = ctx.now.slice(0, 10),
 		suffix = writing ? lock : "";
+	// Overdue work contributes to today's load, but the individual cap follows
+	// the actual CRM date, which does not change when a call is transferred.
+	const days = [...new Set(scheduledDays.map((date) => (date < today ? today : date)))];
 	const from = civilTime((days[0] ?? today) + " 00:00:00"),
 		until = civilTime((days.at(-1) ?? today) + " 00:00:00") + day;
 	const [parameters] = await ctx.tx.execute<
@@ -109,6 +113,9 @@ async function calendar(ctx: Context, days: string[], operators: Map<number, Row
 			});
 	}
 	const ids = [...operators.keys()];
+	const limits = await operatorScheduleLimits(ctx.tx, ids, writing);
+	const counts = await operatorScheduleCountsForDays(ctx.tx, [...limits.keys()], scheduledDays, writing);
+	for (const id of limits.keys()) if (!counts.has(id)) counts.set(id, new Map());
 	if (ids.length && days.length) {
 		const rows = await ctx.tx.execute<{ id: number; at: string }[]>(
 			`SELECT OPERADOR AS id,CAST(DT_AGENDAMENTO AS CHAR) AS at
@@ -147,12 +154,20 @@ async function calendar(ctx: Context, days: string[], operators: Map<number, Row
 		allocate(id: number, date: string, when: number) {
 			loads.get(id + "/" + date)!.added++;
 			additions.set(id, (additions.get(id) ?? 0) + 1);
+			const daily = counts.get(id);
+			const dateKey = Math.floor(when / day);
+			if (daily) daily.set(dateKey, (daily.get(dateKey) ?? 0) + 1);
 			if (when > now) appointments.get(id)!.push(when);
 		},
 		reason(row: Row, when: number, offset: number | null, id?: number): string | null {
 			const date = dayText(Math.max(when, now));
 			const load = id ? loads.get(id + "/" + date) : undefined;
 			if (load && limit > 0 && load.before + load.added >= limit) return labels.DAILY_LIMIT;
+			if (id) {
+				const individual = limits.get(id);
+				if (individual && (counts.get(id)?.get(Math.floor(when / day)) ?? 0) >= individual)
+					return labels.DAILY_LIMIT;
+			}
 			const shifts = enabledShifts(row);
 			if (!shifts.length) return labels.MISSING_SHIFT;
 			// A late commitment consumes one place today, but no new time slot.
@@ -169,6 +184,7 @@ async function calendar(ctx: Context, days: string[], operators: Map<number, Row
 					sunday: yes(parameters["AGENDA_DOMINGO"]),
 					dailyLimit: 0,
 					maxDays: 0,
+					allowSharedStart: true,
 					appointments: current.filter((t) => Math.abs(t - when) < slotDuration),
 				},
 				false,
@@ -234,7 +250,7 @@ export async function distribute(ctx: Context, input: Transfer, original?: Snaps
 		...new Set(
 			data
 				.filter((r) => Number.isFinite(civilTime(r.scheduledAt)))
-				.map((r) => (r.scheduledAt < now ? now.slice(0, 10) : r.scheduledAt.slice(0, 10))),
+				.map((r) => r.scheduledAt.slice(0, 10)),
 		),
 	].sort();
 	const cal = await calendar(ctx, days, targets, writing);
@@ -333,13 +349,15 @@ export async function distribute(ctx: Context, input: Transfer, original?: Snaps
 			for (const id of candidates) {
 				const op = targets.get(id);
 				if (!op) continue;
-				reason = cal.reason(op, when, Number(offsetHours), id);
-				if (!reason) {
+				const blocked = cal.reason(op, when, Number(offsetHours), id);
+				if (!blocked) {
+					reason = null;
 					destinationId = id;
 					destinationName = operatorName(op);
 					cal.allocate(id, date, when);
 					break;
 				}
+				if (reason !== labels.DAILY_LIMIT) reason = blocked;
 			}
 		}
 		items.push({ ...appointment, late: Number(row.late) === 1, destinationId, destinationName, reason });

@@ -26,15 +26,36 @@ export async function operatorScheduleLimits(tx: TenantTransaction, ids: number[
 export async function operatorScheduleCounts(
   tx: TenantTransaction, ids: number[], from: number, until: number, writing: boolean, exclude: number[] = [],
 ) {
+  return countsInRanges(tx, ids, [{ from, until }], writing, exclude);
+}
+
+/** A transfer can include old and future dates. Avoid locking all days in between. */
+export async function operatorScheduleCountsForDays(
+  tx: TenantTransaction, ids: number[], dates: string[], writing: boolean,
+) {
+  const ranges = dates.map(date => {
+    const from = Date.parse(date + "T00:00:00Z");
+    return { from, until: from + day };
+  });
+  return countsInRanges(tx, ids, ranges, writing, []);
+}
+
+async function countsInRanges(
+  tx: TenantTransaction, ids: number[], ranges: { from: number; until: number }[], writing: boolean, exclude: number[],
+) {
   const counts = new Map<number, Map<number, number>>();
-  if (!ids.length) return counts;
+  if (!ids.length || !ranges.length) return counts;
+  const dates = ranges.map(() => "(DT_AGENDAMENTO>=? AND DT_AGENDAMENTO<=?)").join(" OR ");
+  const bounds = ranges.flatMap(({ from, until }) => [
+    civilText(from).replace("T", " "),
+    civilText(Math.min(until - 1000, lastCivilSecond)).replace("T", " ") + ".999999",
+  ]);
   const rows = await tx.execute<{ id: number; date: string; amount: number }[]>(
     `SELECT OPERADOR AS id, DATE_FORMAT(DT_AGENDAMENTO,'%Y-%m-%d') AS date, COUNT(*) AS amount
-     FROM campanhas_clientes WHERE OPERADOR IN (${marks(ids)}) AND DT_AGENDAMENTO>=? AND DT_AGENDAMENTO<=?
+     FROM campanhas_clientes WHERE OPERADOR IN (${marks(ids)}) AND (${dates})
      ${exclude.length ? `AND CODIGO NOT IN (${marks(exclude)})` : ""}
      GROUP BY OPERADOR, DATE_FORMAT(DT_AGENDAMENTO,'%Y-%m-%d')${writing ? " LOCK IN SHARE MODE" : ""}`,
-    [...ids, civilText(from).replace("T", " "),
-      civilText(Math.min(until - 1000, lastCivilSecond)).replace("T", " ") + ".999999", ...exclude],
+    [...ids, ...bounds, ...exclude],
   );
   for (const row of rows) {
     const id = Number(row.id);
