@@ -6,6 +6,29 @@ const { tenantDatabaseConfig } = require("../dist/tenant-database/config");
 const { createTenantMysqlPool } = require("../dist/tenant-database/mysql-pool");
 const { CatalogOrderingService } = require("../dist/catalog-ordering/service");
 const { compileOrder } = require("../dist/catalog-ordering/ordering");
+
+test("state creation is rejected before any tenant transaction", async () => {
+	const service = new CatalogOrderingService({ transaction: assert.fail });
+	const create = {
+		action: "create",
+		kind: "states",
+		fields: { UF: "MG", NOME: "Minas Gerais", FUSOHORARIO: 0 },
+	};
+	for (const body of [
+		create,
+		{ ...create, fields: null },
+		{ ...create, action: ["create"] },
+		{ ...create, action: { toString: null } },
+		{ ...create, kind: ["states"] },
+		{ ...create, action: "save" },
+	]) {
+		await assert.rejects(service.execute("alpha", body), {
+			code: "TENANT_ORDERING_INVALID",
+			outcome: "NOT_COMMITTED",
+		});
+	}
+});
+
 const enabled = process.env.RUN_CATALOG_ORDERING_MYSQL === "true";
 for (const port of require("./isolated-mysql-ports.cjs")("CATALOG_ORDERING_MYSQL_PORTS", [13328, 13329]))
 	test(
@@ -153,20 +176,11 @@ for (const port of require("./isolated-mysql-ports.cjs")("CATALOG_ORDERING_MYSQL
 						await sql(
 							"INSERT INTO uf VALUES('QX','Legacy null',NULL,0)",
 						);
-						await service.execute("alpha", {
-							action: "create",
-							kind: "states",
-							fields: {
-								UF: "QY",
-								NOME: "Legacy append",
-								FUSOHORARIO: 0,
-							},
-						});
 						assert.equal(
 							(await read("states")).items.at(-1).id,
-							"QY",
+							"QX",
 						);
-						await sql("DELETE FROM uf WHERE UF IN ('QX','QY')");
+						await sql("DELETE FROM uf WHERE UF='QX'");
 					},
 				);
 
@@ -352,7 +366,7 @@ for (const port of require("./isolated-mysql-ports.cjs")("CATALOG_ORDERING_MYSQL
 					},
 				);
 				await t.test(
-					"paused campaigns included; append creates all four kinds",
+					"paused campaigns included; new campaign follows existing priorities",
 					async () => {
 						const snap = await read("campaigns");
 						assert.equal(snap.items[0].paused, true);
@@ -374,20 +388,24 @@ for (const port of require("./isolated-mysql-ports.cjs")("CATALOG_ORDERING_MYSQL
 							)[0].PRIORIDADE,
 							3,
 						);
-						await service.execute("alpha", {
-							action: "create",
-							kind: "states",
-							fields: {
-								UF: "MG",
-								NOME: "Minas Gerais",
-								FUSOHORARIO: 0,
-							},
-						});
-						assert.equal(
-							(await sql("SELECT ORDEM FROM uf WHERE UF='MG'"))[0]
-								.ORDEM,
-							3,
-						);
+					},
+				);
+				await t.test(
+					"legacy state registration stays disabled for all tenants",
+					async () => {
+						for (const tenant of Object.keys(names)) {
+							const states = () => sql("SELECT * FROM uf ORDER BY UF", [], tenant);
+							const before = await states();
+							await assert.rejects(
+								service.execute(tenant, {
+									action: "create",
+									kind: "states",
+									fields: { UF: "MG", NOME: "Minas Gerais", FUSOHORARIO: 0 },
+								}),
+								code("TENANT_ORDERING_INVALID"),
+							);
+							assert.deepEqual(await states(), before);
+						}
 					},
 				);
 				await t.test(

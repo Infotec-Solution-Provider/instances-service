@@ -40,7 +40,7 @@ const specs = {
 		table: "uf",
 		key: "UF",
 		order: "ORDEM",
-		fields: ["UF", "NOME", "FUSOHORARIO"],
+		fields: [],
 	},
 	cities: {
 		table: "cidades",
@@ -276,9 +276,8 @@ export class CatalogOrderingService {
 			input &&
 			typeof input === "object" &&
 			!Array.isArray(input) &&
-			["phone-area-create", "phone-area-patch"].includes(
-				String((input as Record<string, unknown>)["action"]),
-			)
+			"action" in input &&
+			(input.action === "phone-area-create" || input.action === "phone-area-patch")
 		)
 			return writePhoneArea(this.database, tenant, input);
 		const body = object(input, [
@@ -292,7 +291,8 @@ export class CatalogOrderingService {
 			"cityMode",
 			"expected",
 		]);
-		if (body["action"] === "criteria") return this.criteria(tenant, body);
+		const action = body["action"];
+		if (action === "criteria") return this.criteria(tenant, body);
 		if (
 			typeof body["kind"] !== "string" ||
 			!Object.hasOwn(specs, body["kind"])
@@ -300,16 +300,18 @@ export class CatalogOrderingService {
 			return fail();
 		const kind = body["kind"] as Kind,
 			spec = specs[kind];
+		if (action !== "read" && action !== "save" && action !== "create")
+			return fail();
+		// Legacy UFs can still be ranked, but the CRM no longer registers them.
+		if (kind === "states" && action === "create") return fail();
 		const scope = scopeFor(
 			kind,
 			body["scope"] ?? (kind === "cities" ? "national" : "all"),
 		);
-		if (!["read", "save", "create"].includes(String(body["action"])))
-			return fail();
 		const allowed =
-			body["action"] === "read"
+			action === "read"
 				? ["action", "kind", "scope"]
-				: body["action"] === "save"
+				: action === "save"
 					? ["action", "kind", "scope", "revision", "ids"]
 					: ["action", "kind", "fields"];
 		object(body, allowed);
@@ -320,21 +322,21 @@ export class CatalogOrderingService {
 				...(kind === "cities" || kind === "states"
 					? ["uf", "cidades"]
 					: []),
-				...(kind === "segments" && body["action"] === "create"
+				...(kind === "segments" && action === "create"
 					? ["unidades"]
 					: []),
 			]),
 		];
 		return this.database.transaction(
 			tenant,
-			`crm.catalog-ordering.${body["action"]}`,
+			`crm.catalog-ordering.${action}`,
 			tables,
 			async (tx) => {
 				const config = await policy(tx);
 				await reviewed(tx, tables);
 				const before = await snapshot(tx, tenant, kind, scope, config);
-				if (body["action"] === "read") return before.value;
-				if (body["action"] === "create") {
+				if (action === "read") return before.value;
+				if (action === "create") {
 					const fields = object(body["fields"], spec.fields) as Row;
 					if ((kind === "campaigns" || kind === "cities") && fields["CODIGO"] === undefined)
 						fields["CODIGO"] = next(before.data, "CODIGO");
@@ -378,12 +380,8 @@ export class CatalogOrderingService {
 									)
 								: before.data,
 							spec.order,
-							kind === "states"
-								? 9999999
-								: kind === "campaigns"
-									? 0
-									: 999999999,
-							kind === "states" || kind === "segments",
+							kind === "campaigns" ? 0 : 999999999,
+							kind === "segments",
 						),
 					};
 					if (kind === "cities") {
