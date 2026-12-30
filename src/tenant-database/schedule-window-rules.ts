@@ -47,6 +47,7 @@ interface Calendar {
 	individualDaily?: { limit: number; counts: ReadonlyMap<number, number> };
 	maxDays: number;
 	appointments: number[];
+	allowSharedStart?: boolean;
 }
 
 export function civilText(at: number): string {
@@ -108,7 +109,7 @@ export function evaluateScheduleWindow(calendar: Calendar, suggest = true): Wind
 		const date = Math.floor(at / day);
 		counts.set(date, (counts.get(date) ?? 0) + 1);
 	}
-	// Every probe moves forward, so overlapping appointments are visited only once.
+	// Probes move forward. Permanently skip only appointments whose interval has ended.
 	let index = 0;
 	const unavailable = new Map<number, WindowReason | null>();
 	function dayReason(date: number): WindowReason | null {
@@ -135,7 +136,12 @@ export function evaluateScheduleWindow(calendar: Calendar, suggest = true): Wind
 		// The Delphi reference uses the operator's shift as the customer's local calling window.
 		if (!knownCommonHours && !localHours(at)) return "CUSTOMER_HOURS";
 		while (index < appointments.length && appointments[index]! + slotDuration <= at) index++;
-		return index < appointments.length && appointments[index]! < at + slotDuration ? "OCCUPIED" : null;
+		// Calls released together use queue priority. A different start still needs the full interval.
+		let candidate = index;
+		if (calendar.allowSharedStart) {
+			while (appointments[candidate] === at) candidate++;
+		}
+		return candidate < appointments.length && appointments[candidate]! < at + slotDuration ? "OCCUPIED" : null;
 	}
 
 	result.reason = reason(requested);

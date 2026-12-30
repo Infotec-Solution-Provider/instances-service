@@ -41,7 +41,7 @@ function probe(requested, changes = {}) {
 	});
 }
 
-test("crosses the two civil clocks and skips busy time, including off-grid slots", () => {
+test("a dedicated window skips busy time, including off-grid slots, in both civil clocks", () => {
 	const appointments = ["10:00", "10:15"].map(value => time("2026-12-15T" + value + ":00"));
 	assert.deepEqual(probe(preview.scheduledAt, { appointments }), {
 		enabled: true, allowed: false, reason: "CUSTOMER_HOURS", offsetHours: -1,
@@ -56,6 +56,29 @@ test("crosses the two civil clocks and skips busy time, including off-grid slots
 	assert.equal(probe("2026-12-15T14:00:00").allowed, true);
 	assert.equal(probe("2026-12-15T18:00:00").reason, "OPERATOR_HOURS");
 	assert.equal(probe("2026-12-15T19:00:00", { shifts: enabledShifts({ ...hours, HORARIO_3: "SIM" }) }).allowed, true);
+});
+
+test("CRM calls may share an exact start, without bypassing nearby appointments or daily limits", () => {
+	const start = "2026-12-15T10:15:00";
+	const at = time(start);
+	const shared = { allowSharedStart: true, appointments: [at, at] };
+	const result = probe(start, shared);
+	assert.equal(result.allowed, true);
+	assert.equal(result.nextAt, null);
+	assert.equal(probe(start, { ...shared, dailyLimit: 2 }).reason, "DAILY_LIMIT");
+	assert.equal(probe(start, { ...shared, dailyLimit: 3 }).allowed, true);
+	assert.equal(probe(start, { ...shared, dailyLimit: 3, batch: { offsets: [0], count: 2 } }).reason, "DAILY_LIMIT");
+	assert.equal(probe(start, { ...shared, allowSharedStart: false }).reason, "OCCUPIED");
+	for (const direction of [-1, 1]) {
+		for (const delta of [1000, 15 * minute - 1000, 15 * minute]) {
+			const appointments = [at, at + direction * delta, at];
+			assert.equal(probe(start, { ...shared, appointments }).reason, delta < 15 * minute ? "OCCUPIED" : null);
+		}
+	}
+	assert.equal(probe("2026-12-15T10:10:00", shared).nextAt, start);
+	assert.equal(probe("2026-12-15T10:16:00", shared).nextAt, "2026-12-15T10:30:00");
+	// Skipping equal starts on one probe must not permanently discard them for later probes.
+	assert.equal(probe(start, { ...shared, appointments: [at, at + minute] }).nextAt, "2026-12-15T10:31:00");
 });
 
 test("a missing UF or shift never implies a zero offset or an always-open office", () => {
@@ -76,6 +99,8 @@ test("handles overnight shifts and checks the customer holiday even when the CRM
 	assert.equal(result.reason, "HOLIDAY");
 	assert.equal(result.nextAt, "2026-12-16T01:00:00");
 	assert.equal(probe("2026-12-15T23:45:00", { shifts, offsetHours: 1,
+		appointments: [time("2026-12-15T23:51:00")] }).nextAt, "2026-12-16T00:06:00");
+	assert.equal(probe("2026-12-16T00:00:00", { shifts, offsetHours: 0, allowSharedStart: true,
 		appointments: [time("2026-12-15T23:51:00")] }).nextAt, "2026-12-16T00:06:00");
 });
 
@@ -205,7 +230,7 @@ function repository(options = {}) {
 			if (sql.startsWith("SELECT h.*")) return [hours];
 			if (sql.startsWith("SELECT AGENDA_SABADO")) return [{ crmNow: "2026-12-15 08:45:00" }];
 			if (sql.startsWith("SELECT CAST(DATA AS CHAR)")) return [];
-			if (sql.startsWith("SELECT CAST(DT_AGENDAMENTO")) return options.busy ? [{ at: "2026-12-15 10:00:00" }] : [];
+			if (sql.startsWith("SELECT CAST(DT_AGENDAMENTO")) return options.busyAt ? [{ at: options.busyAt }] : [];
 			if (sql.includes("COLUMN_NAME='LIMITE_DIARIO_AGENDAMENTO'")) return options.individualLimit ? [{ COLUMN_NAME: "limite_diario_agendamento" }] : [];
 			if (sql.startsWith("SELECT CODIGO AS id,LIMITE_DIARIO_AGENDAMENTO")) return [{ id: 5, max: options.individualLimit }];
 			if (sql.startsWith("SELECT OPERADOR AS id, DATE_FORMAT")) return options.individualCounts ?? [];
@@ -259,13 +284,24 @@ test("the individual daily limit counts completed schedules without making their
 		!sql.includes("CONCLUIDO") && args.at(-1) === 11 && sql.endsWith("LOCK IN SHARE MODE")));
 });
 
+test("individual previews, suggestions and writes accept a shared start for different customers", async t => {
+	activate(t);
+	const { tx } = repository({ busyAt: "2026-12-15 10:00:00" });
+	const at = { ...preview, scheduledAt: whatsapp.scheduledAt };
+	assert.equal((await previewScheduleWindow(tx, preview)).nextAt, at.scheduledAt);
+	assert.equal((await previewScheduleWindow(tx, at)).allowed, true);
+	await createSchedule(tx, { ...at, campaignId: 3 });
+	await requirePersistedScheduleWindow(tx, 11);
+	await writeWhatsappSchedule(tx, whatsapp);
+});
+
 test("writes check the selected operator again, excluding exactly the schedule being edited", async t => {
 	activate(t);
 	const state = {};
 	const { log, tx } = repository(state);
 	const at = { ...preview, scheduledAt: whatsapp.scheduledAt };
 	assert.equal((await previewScheduleWindow(tx, at)).allowed, true);
-	state.busy = true;
+	state.busyAt = "2026-12-15 10:05:00";
 	const blocked = { code: "TENANT_SCHEDULE_WINDOW_BLOCKED", outcome: "NOT_COMMITTED" };
 	await assert.rejects(createSchedule(tx, { ...at, campaignId: 3 }), blocked);
 	await assert.rejects(requirePersistedScheduleWindow(tx, 11), blocked);
@@ -333,7 +369,7 @@ test("signed preview, WhatsApp and monitor edit share the same slot policy and f
 	assert.equal(log.length, 0);
 	assert.equal((await send(preview)).body.data.nextAt, "2026-12-15T10:00:00");
 	assert.equal((await send(whatsapp)).body.data.scheduleId, 11);
-	state.busy = true;
+	state.busyAt = "2026-12-15 10:05:00";
 	const blocked = { status: 409, body: { code: "TENANT_SCHEDULE_WINDOW_BLOCKED", outcome: "NOT_COMMITTED" } };
 	assert.deepEqual(await send(whatsapp), blocked);
 	assert.deepEqual(await send({

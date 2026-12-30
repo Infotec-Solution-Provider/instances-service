@@ -212,6 +212,7 @@ async function readCalendar(
 		dailyLimit: enabled(settings["BLOQ_LIMITE_AGENDAMENTO_DIA"]) ? Number(settings["LIMITE_AGENDAMENTO_DIA"]) || 0 : 0,
 		...(limit ? { individualDaily: { limit, counts: individual?.get(input.operatorId) ?? new Map() } } : {}),
 		holidays: new Set(holidays.map(row => row.date)), appointments: busy,
+		allowSharedStart: !batch, // Campaign generation keeps its own release window.
 	}, !writing);
 }
 

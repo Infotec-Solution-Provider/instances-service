@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { TenantDatabaseError } from "./error";
-import { civilTime } from "./schedule-window-rules";
+import { civilTime, day } from "./schedule-window-rules";
 import type { TenantTransaction } from "./transaction";
 
 export type Policy = "BLOCK" | "REQUEST" | "ALLOW";
@@ -79,21 +79,40 @@ export function dueDate(last: string, days: number, today: string) {
 	return Number.isFinite(from.getTime()) && from.getUTCFullYear() <= 9999 ? from.toISOString().slice(0,10) : null;
 }
 
-type Outside = { last: string; days: number; due: string; now: string };
+type Outside = { last: string; days: number; due: string; now: string; basis: "history" | "registration" };
+const daysBetween = (from: string, to: string) =>
+	(civilTime(to + "T00:00:00") - civilTime(from + "T00:00:00")) / day;
+
 async function outsideDates(tx: TenantTransaction, ids: number[], scheduledAt: string) {
 	if (!Number.isFinite(civilTime(scheduledAt))) return repurchaseError("INVALID");
 	const outside = new Map<number, Outside>();
 	if (!ids.length) return outside;
+	// Same forecast as Customers' nextCustomerRepurchase. Restrict the aggregate
+	// to this selection even on MySQL 5.5, which materializes derived tables.
+	const placeholders = ids.map(() => "?").join(",");
 	const rows = await tx.execute<Row[]>(
-		`SELECT CODIGO,CAST(DATA_ULT_COMPRA AS CHAR) AS purchase,PERIODO_RECOMPRA,
-		 CAST(@inpulse_crm_transfer_at AS CHAR) AS crmNow FROM clientes
-		 WHERE CODIGO IN (${ids.map(() => "?").join(",")}) ORDER BY CODIGO LOCK IN SHARE MODE`, ids);
+		`SELECT c.CODIGO,CAST(c.DATA_ULT_COMPRA AS CHAR) AS purchase,c.PERIODO_RECOMPRA,
+		 CAST(@inpulse_crm_transfer_at AS CHAR) AS crmNow,h.lastPurchase,h.forecast
+		 FROM clientes c LEFT JOIN (
+		   SELECT p.CLIENTE,CAST(MAX(DATE(p.DATA)) AS CHAR) AS lastPurchase,
+		     CAST(DATE(TIMESTAMPADD(SECOND,
+		       ROUND(TIMESTAMPDIFF(SECOND,MIN(DATE(p.DATA)),MAX(DATE(p.DATA))) /
+		         NULLIF(COUNT(DISTINCT DATE(p.DATA))-1,0)),MAX(p.DATA))) AS CHAR) AS forecast
+		   FROM compras p WHERE p.CLIENTE IN (${placeholders})
+		     AND p.DATA >= '1970-01-01' AND COALESCE(p.SITUACAO,'') <> 'C'
+		   GROUP BY p.CLIENTE HAVING COUNT(DISTINCT DATE(p.DATA)) >= 2
+		 ) h ON h.CLIENTE=c.CODIGO
+		 WHERE c.CODIGO IN (${placeholders}) ORDER BY c.CODIGO LOCK IN SHARE MODE`, [...ids, ...ids]);
 	if (rows.length !== ids.length) return repurchaseError("CONFLICT");
 	for (const row of rows) {
-		const now = String(row["crmNow"]), last = String(row["purchase"]).slice(0,10), days = Number(row["PERIODO_RECOMPRA"]);
+		const now = String(row["crmNow"]);
 		if (!Number.isFinite(civilTime(now))) return repurchaseError("UNAVAILABLE");
-		const due = dueDate(last, days, now.slice(0,10));
-		if (due && scheduledAt.slice(0,10) > due) outside.set(Number(row["CODIGO"]), { last, days, due, now });
+		const history = row["forecast"] != null;
+		const last = String(history ? row["lastPurchase"] : row["purchase"]).slice(0,10);
+		const due = history ? String(row["forecast"]) : dueDate(last, Number(row["PERIODO_RECOMPRA"]), now.slice(0,10));
+		if (due && scheduledAt.slice(0,10) > due) outside.set(Number(row["CODIGO"]), {
+			last, days: daysBetween(last, due), due, now, basis: history ? "history" : "registration",
+		});
 	}
 	return outside;
 }
@@ -115,7 +134,7 @@ function fields(input: Input, date: Outside, admin: boolean, details: Row) {
 	return [input.source, input.source + ":" + (input.operationId ?? randomUUID()), input.actorId, input.customerId,
 		input.campaignId, input.operatorId, input.scheduleId ?? null, date.last, date.days, date.due, input.scheduledAt.replace("T"," "),
 		date.now, input.repurchase?.reason ?? null, admin ? "APPROVED" : "PENDING", admin ? input.actorId : null,
-		admin ? date.now : null, JSON.stringify(details)];
+		admin ? date.now : null, JSON.stringify({ ...details, basis: date.basis })];
 }
 const marks = "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
 export async function guardGeneratedRepurchase(tx: TenantTransaction, actorId: number, campaignId: number,
@@ -168,15 +187,16 @@ export async function guardRepurchase(tx: TenantTransaction, input: Input): Prom
 export async function guardBatch(tx: TenantTransaction, source: "BATCH" | "CAMPAIGN", actorId: number,
 	scheduledAt: string, targets: Target[], writing: boolean, repurchase?: RepurchaseConfirmation) {
 	const policy = await readPolicy(tx);
-	const blocked = new Set<number>();
-	if (!policy || policy === "ALLOW" || !targets.length) return blocked;
+	const notices = new Map<number, { dueDate: string; daysOverdue: number; basis: Outside["basis"]; blocked: boolean }>();
+	if (!policy || policy === "ALLOW" || !targets.length) return notices;
 	const outside = await outsideDates(tx, [...new Set(targets.map(t => t.customerId))], scheduledAt);
-	if (!outside.size) return blocked;
-	if (policy === "BLOCK") {
-		if (writing) return repurchaseError("BLOCKED");
-		return new Set(outside.keys());
-	}
-	if (!writing) return blocked;
+	if (!outside.size) return notices;
+	if (writing && policy === "BLOCK") return repurchaseError("BLOCKED");
+	for (const [id, date] of outside) notices.set(id, {
+		dueDate: date.due, daysOverdue: daysBetween(date.due, scheduledAt.slice(0,10)),
+		basis: date.basis, blocked: policy === "BLOCK",
+	});
+	if (!writing) return notices;
 	if (!(await currentActor(tx, actorId)).admin) return repurchaseError("FORBIDDEN");
 	if (!repurchase?.confirmed) return repurchaseError("CONFIRM");
 	const entries = targets.flatMap(t => {
@@ -187,5 +207,5 @@ export async function guardBatch(tx: TenantTransaction, source: "BATCH" | "CAMPA
 		const chunk = entries.slice(i,i+250);
 		await tx.execute(insert + chunk.map(() => marks).join(","), chunk.flat());
 	}
-	return blocked;
+	return notices;
 }

@@ -25,6 +25,9 @@ CREATE TABLE operadores(CODIGO INT PRIMARY KEY,NOME VARCHAR(60),ATIVO CHAR(3),NI
 INSERT INTO operadores VALUES (1,'Admin','SIM','ADMIN',1),(2,'Operador','SIM','ATIVO',1),(3,'Outro','SIM','ATIVO',1),(4,'Admin 2','SIM','ADMIN',1);
 CREATE TABLE clientes(CODIGO INT PRIMARY KEY,RAZAO VARCHAR(60),ATIVO CHAR(3),SETOR INT,DATA_ULT_COMPRA DATE,PERIODO_RECOMPRA INT) ENGINE=InnoDB;
 INSERT INTO clientes VALUES(10,'Cliente','SIM',1,CURDATE()-INTERVAL 1 DAY,1),(11,'Novo','SIM',1,NULL,1);
+CREATE TABLE compras(CLIENTE INT, DATA DATE, SITUACAO CHAR(1), INDEX por_cliente(CLIENTE)) ENGINE=InnoDB;
+INSERT INTO compras VALUES(10,CURDATE(),NULL),(10,CURDATE(),'A'),(10,CURDATE()-INTERVAL 60 DAY,'C'),
+  (10,'1969-12-31','A'),(11,CURDATE(),NULL),(11,CURDATE()-INTERVAL 5 DAY,'A');
 CREATE TABLE campanhas(CODIGO INT PRIMARY KEY, PAUSADA CHAR(3), PAUSAR_AG_PUBLICA CHAR(3)) ENGINE=InnoDB;
 INSERT INTO campanhas VALUES(1,'NAO','NAO');
 CREATE TABLE campanhas_clientes(CODIGO INT AUTO_INCREMENT PRIMARY KEY,CLIENTE INT,CAMPANHA INT,OPERADOR INT,
@@ -60,7 +63,11 @@ for(const port of require("./isolated-mysql-ports.cjs")("REPURCHASE_MYSQL_PORTS"
       assert.equal((await guard({customerId:11})).pending,false);
       await assert.rejects(guard({actorId:1,repurchase}),{code:"TENANT_REPURCHASE_BLOCKED"});
       const blocked=await execute(tx=>guardBatch(tx,"BATCH",1,scheduledAt,[target,{...target,customerId:11}],false));
-      assert.deepEqual([...blocked],[10]);
+      assert.deepEqual([...blocked],[[10,{dueDate:today,daysOverdue:2,basis:"registration",blocked:true}]]);
+      // With two distinct purchase days, a later historical forecast overrides the expired registration.
+      await admin.query("INSERT INTO compras VALUES(10,CURDATE()-INTERVAL 4 DAY,'A')");
+      assert.equal((await guard({})).pending,false);
+      await admin.query("DELETE FROM compras WHERE CLIENTE=10 AND DATA=CURDATE()-INTERVAL 4 DAY");
       await assert.rejects(api("settings",2,{mode:"ALLOW"}),{code:"TENANT_REPURCHASE_FORBIDDEN"});
       await mode("REQUEST");
       await admin.query(migration);
@@ -108,6 +115,7 @@ for(const port of require("./isolated-mysql-ports.cjs")("REPURCHASE_MYSQL_PORTS"
       assert.equal((await admin.query("SELECT HOUR(DT_AGENDAMENTO) h FROM campanhas_clientes WHERE CODIGO=8"))[0][0].h,13);
       await mode("ALLOW");
       assert.deepEqual(await guard({}),{pending:false});
+      assert.equal((await execute(tx=>guardBatch(tx,"BATCH",1,scheduledAt,[target],false))).size,0);
     } finally {
       if(previous===undefined)delete process.env.ADMIN_ENVIRONMENT;else process.env.ADMIN_ENVIRONMENT=previous;
       await db.close();

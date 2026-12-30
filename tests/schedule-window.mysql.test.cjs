@@ -89,18 +89,19 @@ for (const port of isolatedMysqlPorts("SCHEDULE_WINDOW_MYSQL_PORTS", [14355, 143
 			assert.equal((await preview({ scheduledAt: dates.tomorrow + "T09:30:00" })).nextAt, input.scheduledAt);
 			assert.equal((await preview({})).allowed, true);
 			await assert.rejects(create({ scheduledAt: dates.tomorrow + "T09:30:00" }), { code: "TENANT_SCHEDULE_WINDOW_BLOCKED" });
-			const results = await Promise.allSettled([create({}), create({ customerId: 11 })]);
-			const winner = results.findIndex(r => r.status === "fulfilled");
-			assert.ok(winner >= 0);
-			assert.equal(results[1 - winner].reason?.code, "TENANT_SCHEDULE_WINDOW_BLOCKED");
-			const customerId = 10 + winner, scheduleId = results[winner].value.scheduleId;
+			const [{ scheduleId }, other] = await Promise.all([create({}), create({ customerId: 11 })]);
+			const customerId = 10;
+			assert.notEqual(scheduleId, other.scheduleId);
+			await assert.rejects(create({}), { code: "TENANT_SCHEDULE_CREATE_PENDING" });
 			assert.equal((await preview({ customerId, scheduleId })).allowed, true);
-			assert.equal((await preview({ customerId: 11 - winner })).nextAt, dates.tomorrow + "T10:15:00");
+			assert.equal((await preview({ customerId: 12 })).allowed, true);
+			assert.equal((await preview({ customerId: 12, scheduledAt: dates.tomorrow + "T10:01:00" })).nextAt,
+				dates.tomorrow + "T10:15:00");
 			await assert.rejects(db.transaction(tenant, "telephony.schedule.edit", windowTables, async tx => {
 				await tx.execute("UPDATE campanhas_clientes SET DT_AGENDAMENTO=? WHERE CODIGO=?", [dates.tomorrow + " 13:15:00", scheduleId]);
 				await requirePersistedScheduleWindow(tx, scheduleId);
 			}), { code: "TENANT_SCHEDULE_WINDOW_BLOCKED" });
-			const [[saved]] = await admin.query("SELECT CAST(DT_AGENDAMENTO AS CHAR) AS at FROM campanhas_clientes");
+			const [[saved]] = await admin.query("SELECT CAST(DT_AGENDAMENTO AS CHAR) AS at FROM campanhas_clientes WHERE CODIGO=?", [scheduleId]);
 			assert.equal(saved.at, dates.tomorrow + " 10:00:00");
 			const whatsapp = (expectedCompleted, scheduledAt, expected = {}) => db.transaction(tenant, whatsappScheduleOperation, windowTables,
 				tx => writeWhatsappSchedule(tx, { customerId, operatorId: 2, scheduleId, scheduledAt, expectedCompleted,
@@ -121,6 +122,8 @@ for (const port of isolatedMysqlPorts("SCHEDULE_WINDOW_MYSQL_PORTS", [14355, 143
 			const completed = () => whatsapp(true, dates.tomorrow + "T14:15:00", { expectedScheduledAt: targets[0] });
 			assert.ok((await completed()).scheduleId > scheduleId);
 			await assert.rejects(completed(), changed);
+			// The campaign fixture starts with one pending call, as before shared starts were allowed.
+			await admin.query("UPDATE campanhas_clientes SET CONCLUIDO='SIM' WHERE CODIGO=?", [other.scheduleId]);
 			await t.test("signed campaign generation rechecks audiences, occupancy, holidays and cap before commit", async () => {
 				await checkCampaign(admin, db, tenant, dates.tomorrow);
 			});
@@ -189,7 +192,7 @@ async function checkCampaign(admin, db, tenant, day) {
 		afterHoliday.setUTCDate(afterHoliday.getUTCDate() + 2);
 		assert.equal(full.nextAt, afterHoliday.toISOString().slice(0, 19));
 		assert.deepEqual(await generate("11:15:00"), blocked);
-		await admin.query("UPDATE parametros SET LIMITE_AGENDAMENTO_DIA=5");
+		await admin.query("UPDATE parametros SET LIMITE_AGENDAMENTO_DIA=6");
 		assert.equal((await preview("11:00:00")).body.data.reason, "OCCUPIED");
 		assert.deepEqual(await generate("11:00:00"), blocked);
 		assert.deepEqual(await progress(), { GERADO_LISTA: "NAO", count: 0 });
