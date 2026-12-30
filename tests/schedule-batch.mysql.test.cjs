@@ -199,7 +199,8 @@ for (const port of isolatedMysqlPorts("SCHEDULE_BATCH_MYSQL_PORTS", [14355, 1438
       assert.deepEqual(updated, saved.map(item => ({ ...item, due: nextDay + " 12:00:00" })));
 
       await admin.query("UPDATE parametros SET LIMITE_AGENDAMENTO_DIA=10");
-      assert.equal((await preview([14], { scheduledAt: move.scheduledAt })).items[0].reason, "OCCUPIED");
+      assert.equal((await preview([14], { scheduledAt: move.scheduledAt })).items[0].reason, null);
+      assert.equal((await preview([14], { scheduledAt: nextDay + "T12:01:00" })).items[0].reason, "OCCUPIED");
       assert.equal((await preview([14], { destination: { kind: "operator", operatorId: 3 } })).items[0].reason, "OPERATOR");
       const global = { ...pilot, actorId: 9, sectorId: 3 };
       const publicDestination = { destination: { kind: "public" } };
@@ -315,9 +316,10 @@ for (const port of isolatedMysqlPorts("SCHEDULE_BATCH_MYSQL_PORTS", [14355, 1438
       const sameSlot = await prepare({ scheduleIds: move.scheduleIds, scheduledAt: mixed.scheduledAt, priority: "normal" });
       await send(sameSlot, global);
       assert.equal((await readSchedule()).AGENDA, 1);
-      const occupied = await send({ action: "preview", scheduleIds: [pageMove.scheduleIds[0]],
-        scheduledAt: mixed.scheduledAt, destination: mixed.destination, priority: "normal" }, global);
-      assert.equal(occupied.items[0].reason, "OCCUPIED");
+      const shared = { scheduleIds: [pageMove.scheduleIds[0]], scheduledAt: mixed.scheduledAt,
+        destination: mixed.destination, priority: "normal" };
+      assert.equal((await send({ ...shared, action: "preview", scheduledAt: nextDay + "T15:59:00" }, global)).items[0].reason, "OCCUPIED");
+      assert.equal((await send(await prepare(shared), global)).items[0].scheduleId, pageMove.scheduleIds[0]);
 
       const transfer = await coverageFixture(admin);
       await withCoverage("nunes", async () => {
@@ -385,6 +387,64 @@ test("temporary batch pins the Infotec target and requires activation only for n
 });
 
 for (const port of isolatedMysqlPorts("SCHEDULE_BATCH_MYSQL_PORTS", [14355, 14380])) {
+  test(`MySQL ${port}: monitor uses historical forecast in preview, confirmation and audit`, {
+    skip: process.env.RUN_SCHEDULE_BATCH_MYSQL !== "1",
+  }, async t => {
+    setTemporaryTestEnvironment(t, { ADMIN_ENVIRONMENT: "homolog", CRM_LOCAL_QUEUE_TENANTS: undefined });
+    const connection = { host: "127.0.0.1", port, user: "root", password: "" };
+    const database = `schedule_forecast_${process.pid}_${Date.now()}`;
+    const admin = await mysql.createConnection({ ...connection, multipleStatements: true });
+    const db = new TenantDatabase(async tenant => ({ ...connection, database, tenant }));
+    const send = payload => {
+      const input = parseScheduleBatchCommand({ ...pilot, ...payload, sectorId: null });
+      return db.transaction("infotec", scheduleBatchOperation, scheduleBatchTables(input, "infotec"),
+        tx => runScheduleBatch(tx, input, secret));
+    };
+    try {
+      const repurchase = fs.readFileSync(path.join(__dirname, "../docs/sql/20261222-crm-repurchase.sql"), "utf8");
+      await admin.query(`CREATE DATABASE ${database}; USE ${database}; ${setup} ${migration}
+        ALTER TABLE parametros ADD BLOQUEAR_AGENDAMENTO_FORA_PERIODO_RECOMPRA CHAR(1);
+        ALTER TABLE clientes ADD DATA_ULT_COMPRA DATE, ADD PERIODO_RECOMPRA INT;
+        UPDATE clientes SET DATA_ULT_COMPRA=CURDATE(),PERIODO_RECOMPRA=90 WHERE CODIGO=10;
+        CREATE TABLE compras(CLIENTE INT, DATA DATE, SITUACAO CHAR(1), INDEX por_cliente(CLIENTE)) ENGINE=InnoDB;
+        INSERT INTO compras VALUES (10,CURDATE()-INTERVAL 5 DAY,'A'),(10,CURDATE()-INTERVAL 1 DAY,NULL),
+          (10,CURDATE(),'A'),(10,CURDATE(),'A'),(10,CURDATE()-INTERVAL 100 DAY,'C');
+        INSERT INTO campanhas_clientes (CODIGO, CLIENTE, CAMPANHA, OPERADOR, DT_AGENDAMENTO, CONCLUIDO, AGENDA, ORDEM, FONE1)
+          VALUES (101,10,4,2,'2020-01-03 11:00:00','NAO',1,1,'11900000000'),
+                 (102,11,5,2,'2020-01-03 11:00:00','NAO',1,2,'11900000000');
+        ${repurchase}
+        UPDATE crm_repurchase_settings SET policy='REQUEST' WHERE id=1;`);
+      const [[{ today, due, later }]] = await admin.query(`SELECT CAST(CURDATE() AS CHAR) today,
+        CAST(CURDATE()+INTERVAL 2 DAY AS CHAR) due,CAST(CURDATE()+INTERVAL 3 DAY AS CHAR) later`);
+      const select = { scheduleIds: [101,102], scheduledAt: later + "T11:00:00" };
+      const preview = changes => send({ ...select, action: "preview", ...changes });
+      // The Monitor projects two and a half days, so the whole second day remains valid.
+      assert.equal((await preview({scheduledAt:due+"T11:00:00"})).items[0].repurchase, undefined);
+      const result = await preview();
+      assert.deepEqual(result.items.map(item => item.reason), [null,null]);
+      assert.deepEqual(result.items[0].repurchase, {dueDate:due,daysOverdue:1,basis:"history"});
+      assert.equal(result.items[1].repurchase, undefined);
+      const confirm = { ...select, action:"confirm", operationId: result.operationId, version: result.version };
+      await assert.rejects(send(confirm), {code:"TENANT_REPURCHASE_CONFIRM"});
+      await admin.query("UPDATE crm_repurchase_settings SET policy='BLOCK' WHERE id=1");
+      const limited = await preview();
+      assert.deepEqual(limited.items.map(item=>item.reason), ["REPURCHASE_BLOCKED",null]);
+      assert.deepEqual(limited.items[0].repurchase, result.items[0].repurchase);
+      await admin.query("UPDATE crm_repurchase_settings SET policy='REQUEST' WHERE id=1; INSERT INTO compras VALUES(10,CURDATE()-INTERVAL 3 DAY,'A')");
+      const authorized = { ...confirm, repurchase:{confirmed:true} };
+      await assert.rejects(send(authorized), {code:"TENANT_SCHEDULE_BATCH_CHANGED"});
+      assert.equal((await admin.query("SELECT COUNT(*) n FROM crm_repurchase_requests"))[0][0].n,0);
+      await admin.query("DELETE FROM compras WHERE CLIENTE=10 AND DATA=CURDATE()-INTERVAL 3 DAY");
+      await send(authorized);
+      const [audit] = await admin.query("SELECT CAST(last_purchase AS CHAR) lastDate, period_days daysCount, CAST(due_date AS CHAR) dueDate, status FROM crm_repurchase_requests");
+      assert.deepEqual(audit,[{lastDate:today,daysCount:2,dueDate:due,status:"APPROVED"}]);
+    } finally {
+      await db.close();
+      await admin.query(`DROP DATABASE IF EXISTS ${database}`);
+      await admin.end();
+    }
+  });
+
   test(`MySQL ${port}: Infotec uses its validity table and respects other writers on the shared agenda`, {
     skip: process.env.RUN_SCHEDULE_BATCH_MYSQL !== "1",
   }, async t => {

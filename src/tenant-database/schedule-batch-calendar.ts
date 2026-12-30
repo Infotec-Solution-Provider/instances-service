@@ -65,6 +65,7 @@ export async function readScheduleBatchCalendar(
 			const result = evaluateScheduleWindow({
 				now, requested, offsetHours, ...allowedDays, shifts: enabledShifts(shift),
 				appointments: current.filter(item => item.id !== scheduleId).map(item => item.at),
+				allowSharedStart: true,
 				dailyLimit: operatorId === null ? 0 : limit,
 				...(individualLimit ? { individualDaily: { limit: individualLimit,
 					counts: new Map([[dateKey, Math.max(0, individualCount - Number(alreadyCounted))]]) } } : {}),

@@ -427,16 +427,22 @@ export async function runScheduleBatch(tx: TenantTransaction, input: ScheduleBat
 	}
 	const reviewResult = await review(tx, input, nunes, restricted, requestHash);
 	if ("saved" in reviewResult) return reviewResult.saved;
-	const { rows } = reviewResult;
-	const targets = rows.flatMap(row => row.item.reason || !row.item.customerId ||
-		row.item.original?.scheduledAt === input.scheduledAt.replace("T", " ") ? [] : [{
-			customerId: row.item.customerId, operatorId: row.operatorId, campaignId: row.campaignId, scheduleId: row.item.scheduleId,
-		}]);
-	const blocked = await guardBatch(tx, "BATCH", input.actorId, input.scheduledAt, targets, writing,
+	const changedCustomer = ({ item }: typeof reviewResult.rows[number]) =>
+		item.reason || item.original?.scheduledAt === input.scheduledAt.replace("T", " ") ? null : item.customerId;
+	const targets = reviewResult.rows.flatMap(row => {
+		const customerId = changedCustomer(row);
+		return customerId ? [{ customerId, operatorId: row.operatorId, campaignId: row.campaignId, scheduleId: row.item.scheduleId }] : [];
+	});
+	const notices = await guardBatch(tx, "BATCH", input.actorId, input.scheduledAt, targets, writing,
 		input.action === "confirm" ? input.repurchase : undefined);
-	for (const row of rows) {
-		if (!row.item.reason && row.item.customerId && blocked.has(row.item.customerId)) row.item.reason = "REPURCHASE_BLOCKED";
-	}
+	// Include the warning in the signed preview. A changed deadline requires a new review.
+	const rows = reviewResult.rows.map(row => {
+		const customerId = changedCustomer(row);
+		const notice = customerId && notices.get(customerId);
+		if (!notice) return row;
+		const { blocked, ...repurchase } = notice;
+		return { ...row, item: { ...row.item, repurchase, reason: blocked ? "REPURCHASE_BLOCKED" : null } };
+	});
 	const eligible = rows.filter(row => row.item.reason === null);
 	const operationId = writing ? input.operationId : randomUUID();
 	const version = createHmac("sha256", key).update(JSON.stringify([
